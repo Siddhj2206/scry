@@ -6,6 +6,7 @@
 
 pub mod a11y_common;
 pub mod changes;
+pub mod compact;
 pub mod input;
 pub mod node;
 pub mod observe;

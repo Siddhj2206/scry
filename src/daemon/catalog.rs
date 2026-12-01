@@ -36,6 +36,19 @@ pub struct ToolMeta {
     pub destructive: bool,
     /// The call reaches outside scry (`openWorldHint`).
     pub open_world: bool,
+    /// The surfaces (besides [`Surface::All`]) that list this tool.
+    pub on: On,
+}
+
+/// Which non-`all` surfaces list a tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum On {
+    /// Only the typed surface (the default for a verb).
+    Typed,
+    /// Only the compact surface (`workspaces`, `execute`).
+    Compact,
+    /// Both surfaces (`status`).
+    Both,
 }
 
 fn no_params() -> Value {
@@ -52,6 +65,7 @@ impl ToolMeta {
             idempotent: false,
             destructive: false,
             open_world: false,
+            on: On::Typed,
         }
     }
 
@@ -83,6 +97,18 @@ impl ToolMeta {
         self.open_world = true;
         self
     }
+
+    /// Lists the tool on the compact surface as well as the typed one.
+    pub const fn compact(mut self) -> Self {
+        self.on = On::Both;
+        self
+    }
+
+    /// Lists the tool on the compact surface only.
+    pub const fn compact_only(mut self) -> Self {
+        self.on = On::Compact;
+        self
+    }
 }
 
 /// Which tools a client sees.
@@ -91,6 +117,9 @@ impl ToolMeta {
 pub enum Surface {
     /// One tool per Control API verb.
     Typed,
+    /// `status`, `workspaces` and `execute`: the typed verbs run as
+    /// `execute` steps.
+    Compact,
     /// Every tool on every surface.
     All,
 }
@@ -100,14 +129,17 @@ impl Surface {
     pub fn name(self) -> &'static str {
         match self {
             Self::Typed => "typed",
+            Self::Compact => "compact",
             Self::All => "all",
         }
     }
 
     /// Whether `def` is a tool on this surface.
-    fn includes(self, _def: &MethodDef) -> bool {
-        match self {
-            Self::Typed | Self::All => true,
+    pub fn includes(self, def: &MethodDef) -> bool {
+        match (self, def.mcp.on) {
+            (Self::All, _) | (_, On::Both) => true,
+            (Self::Typed, on) => on == On::Typed,
+            (Self::Compact, on) => on == On::Compact,
         }
     }
 }
@@ -131,6 +163,7 @@ pub fn instructions(surface: Surface) -> String {
     match surface {
         // `all` carries every typed tool, so the typed guide holds.
         Surface::Typed | Surface::All => guide::typed(),
+        Surface::Compact => guide::compact(),
     }
 }
 
@@ -222,7 +255,7 @@ pub const TOOL_CATALOG: MethodDef = MethodDef {
         || {
             json!({
                 "client": {"type": "string", "description": "MCP clientInfo.name to choose the surface for."},
-                "surface": {"type": "string", "enum": ["typed", "all"], "description": "Force a surface."},
+                "surface": {"type": "string", "enum": ["typed", "compact", "all"], "description": "Force a surface."},
             })
         },
         &[],
@@ -387,6 +420,60 @@ mod tests {
                 assert!(text.contains(phrase), "{verb}: {text:?} lacks {phrase:?}");
             }
         }
+    }
+
+    fn names(surface: Surface) -> Vec<String> {
+        tools(Some(surface), None)
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn compact_surface_is_status_workspaces_execute() {
+        let compact: HashSet<String> = names(Surface::Compact).into_iter().collect();
+        assert_eq!(
+            compact,
+            HashSet::from(["status", "workspaces", "execute"].map(String::from))
+        );
+        let typed = names(Surface::Typed);
+        assert!(!typed.contains(&"execute".to_string()), "{typed:?}");
+        assert!(!typed.contains(&"workspaces".to_string()), "{typed:?}");
+        assert!(typed.contains(&"status".to_string()));
+        let all = names(Surface::All);
+        for name in typed.iter().chain(&names(Surface::Compact)) {
+            assert_eq!(
+                all.iter().filter(|n| *n == name).count(),
+                1,
+                "{name} in {all:?}"
+            );
+        }
+        assert_eq!(catalog(Some(Surface::Compact), None)["surface"], "compact");
+    }
+
+    #[test]
+    fn override_wins_over_client_name() {
+        assert_eq!(
+            select_surface(Some(Surface::Compact), Some("claude-code")),
+            Surface::Compact
+        );
+        assert_eq!(
+            select_surface(Some(Surface::Compact), None),
+            Surface::Compact
+        );
+        let surface: Surface = serde_json::from_value(json!("compact")).unwrap();
+        assert_eq!(surface, Surface::Compact);
+    }
+
+    #[test]
+    fn execute_and_workspaces_annotations() {
+        let all = tools(Some(Surface::All), None);
+        let hints =
+            |verb: &str| all.iter().find(|t| t["name"] == verb).unwrap()["annotations"].clone();
+        assert_eq!(hints("execute")["readOnlyHint"], false);
+        assert_eq!(hints("execute")["idempotentHint"], false);
+        assert_eq!(hints("workspaces")["readOnlyHint"], false);
+        assert_eq!(hints("workspaces")["destructiveHint"], true);
     }
 
     #[test]

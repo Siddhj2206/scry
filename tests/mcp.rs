@@ -32,6 +32,12 @@ struct Mcp {
 impl Mcp {
     /// Spawns `scry <args> mcp` with extra environment and runs `initialize`.
     fn spawn(args: &[OsString], env: &[(&str, &Path)]) -> Self {
+        Self::spawn_with(args, &[], env)
+    }
+
+    /// Spawns `scry <args> mcp <mcp_args>` with extra environment and runs
+    /// `initialize`.
+    fn spawn_with(args: &[OsString], mcp_args: &[&str], env: &[(&str, &Path)]) -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -40,7 +46,7 @@ impl Mcp {
         let client = rt.block_on(async {
             let transport = TokioChildProcess::new(
                 tokio::process::Command::new(env!("CARGO_BIN_EXE_scry")).configure(|cmd| {
-                    cmd.args(args).arg("mcp");
+                    cmd.args(args).arg("mcp").args(mcp_args);
                     for (key, value) in env {
                         cmd.env(key, value);
                     }
@@ -441,11 +447,12 @@ fn tools_list_is_every_verb_once_with_strict_schemas() {
     let names: Vec<String> = tools.iter().map(|t| t.name.to_string()).collect();
     let unique: HashSet<&str> = names.iter().map(String::as_str).collect();
     assert_eq!(unique.len(), names.len(), "duplicates in {names:?}");
-    let registered: HashSet<&str> = scry::daemon::router::METHODS
+    let typed: HashSet<&str> = scry::daemon::router::METHODS
         .iter()
+        .filter(|d| scry::daemon::catalog::Surface::Typed.includes(d))
         .map(|d| d.name)
         .collect();
-    assert_eq!(unique, registered);
+    assert_eq!(unique, typed);
 
     for tool in &tools {
         let name = &tool.name;
@@ -565,4 +572,157 @@ fn mcp_autostarts_on_default_socket_and_honors_no_autostart() {
         "hint: {message}"
     );
     assert!(!dead.exists(), "--no-autostart must not start a daemon");
+}
+
+// -- the compact surface -----------------------------------------------------------
+
+fn tool_names(mcp: &Mcp) -> HashSet<String> {
+    mcp.tools().iter().map(|t| t.name.to_string()).collect()
+}
+
+/// A client on `socket` with `scry mcp --tools <tools>`.
+fn with_tools(socket: &Path, tools: &str) -> Mcp {
+    Mcp::spawn_with(
+        &["--socket".into(), socket.into()],
+        &["--tools", tools],
+        &[],
+    )
+}
+
+/// `--tools compact` (or `SCRY_MCP_TOOLS`) serves exactly the three compact
+/// tools and the compact guide; `all` lists both surfaces.
+#[test]
+fn tools_flag_selects_the_surface() {
+    let daemon = common::daemon::spawn_daemon();
+    let compact: HashSet<String> = ["status", "workspaces", "execute"].map(String::from).into();
+
+    let mcp = with_tools(&daemon.socket_path, "compact");
+    assert_eq!(tool_names(&mcp), compact);
+    assert_eq!(
+        mcp.instructions().as_deref(),
+        Some(scry::daemon::guide::compact().as_str())
+    );
+    drop(mcp);
+
+    let mcp = Mcp::spawn(
+        &["--socket".into(), daemon.socket_path.clone().into()],
+        &[("SCRY_MCP_TOOLS", Path::new("compact"))],
+    );
+    assert_eq!(tool_names(&mcp), compact);
+    drop(mcp);
+
+    let all = tool_names(&with_tools(&daemon.socket_path, "all"));
+    for name in [
+        "execute",
+        "workspaces",
+        "get_tree",
+        "workspace_create",
+        "status",
+    ] {
+        assert!(all.contains(name), "all lacks {name}: {all:?}");
+    }
+}
+
+/// One `execute` call runs wait → tree → click → capture: the click lands
+/// as a real pointer event and the capture comes back as image content,
+/// with each step's compact line in order.
+#[test]
+fn execute_runs_the_loop_with_image_content() {
+    let daemon = common::daemon::spawn_daemon();
+    let mcp = with_tools(&daemon.socket_path, "compact");
+    let created = mcp.call("workspaces", json!({"action": "create", "id": "ex"}));
+    let ws = &structured(&created)["workspace"];
+    let mut wl = common::TestClient::connect(Path::new(ws["socket_path"].as_str().unwrap()));
+    let _toplevel = wl.map_toplevel(400, 300, "org.scry.Exec", "Exec");
+    let _peer = a11y::serve(
+        ws["bus"]["at_spi"]["address"].as_str().unwrap(),
+        &app_tree("Exec", "Go"),
+    );
+
+    // Inspect in one execute to learn the button's ref and window...
+    let probe = mcp.call(
+        "execute",
+        json!({"steps": [
+            {"tool": "wait_for_window", "args": {"workspace": "ex", "title": "Exec", "timeout_ms": 10_000}},
+            {"tool": "get_tree", "args": {"workspace": "ex"}},
+        ], "return": "last"}),
+    );
+    let tree = &structured(&probe)["steps"][0]["result"];
+    let button_ref = find_role(tree, "button")["ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let window_id = button_window(tree);
+
+    // ...then run the whole loop as one batch.
+    let result = mcp.call(
+        "execute",
+        json!({"steps": [
+            {"tool": "wait_for_window", "args": {"workspace": "ex", "title": "Exec", "timeout_ms": 10_000}},
+            {"tool": "get_tree", "args": {"workspace": "ex"}},
+            {"tool": "click_node", "args": {"workspace": "ex", "ref": button_ref}},
+            {"tool": "capture_window", "args": {"workspace": "ex", "window": window_id}},
+        ]}),
+    );
+    wl.pump_until(|s| {
+        s.pointer_buttons.contains(&(BTN_LEFT, 1)) && s.pointer_buttons.contains(&(BTN_LEFT, 0))
+    });
+
+    let lines = text(&result);
+    let order: Vec<usize> = [
+        "[0] wait_for_window",
+        "[1] get_tree",
+        "[2] click_node",
+        "[3] capture_window",
+    ]
+    .iter()
+    .map(|head| {
+        lines
+            .find(head)
+            .unwrap_or_else(|| panic!("no {head:?} in {lines}"))
+    })
+    .collect();
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{lines}");
+    assert!(
+        lines.contains(&format!("[{button_ref}] button \"Go\"")),
+        "{lines}"
+    );
+    assert!(lines.contains("clicked "), "{lines}");
+    assert!(lines.contains("400x300"), "{lines}");
+
+    let images: Vec<_> = result.content.iter().filter_map(|c| c.as_image()).collect();
+    assert_eq!(images.len(), 1, "{result:?}");
+    let bytes = BASE64.decode(&images[0].data).unwrap();
+    let decoded = image::load_from_memory(&bytes).unwrap().to_rgba8();
+    assert_eq!(decoded.dimensions(), (400, 300));
+    assert!(!lines.contains(&images[0].data[..16]), "base64 in text");
+}
+
+/// A failing step makes the call an error naming the step and its hint,
+/// with the earlier steps' lines kept.
+#[test]
+fn execute_failure_names_the_step_and_its_hint() {
+    let daemon = common::daemon::spawn_daemon();
+    let mcp = with_tools(&daemon.socket_path, "compact");
+    mcp.call(
+        "workspaces",
+        json!({"action": "create", "id": "ro", "readOnly": true}),
+    );
+    let result = mcp
+        .try_call(
+            "execute",
+            json!({"steps": [
+                {"tool": "list_windows", "args": {"workspace": "ro"}},
+                {"tool": "click", "args": {"workspace": "ro", "x": 1, "y": 1}},
+                {"tool": "list_windows", "args": {"workspace": "ro"}},
+            ]}),
+        )
+        .unwrap();
+    assert_eq!(result.is_error, Some(true), "{result:?}");
+    let lines = text(&result);
+    assert!(lines.contains("[0] list_windows"), "{lines}");
+    assert!(lines.contains("[1] click failed: READ_ONLY: "), "{lines}");
+    assert!(lines.contains("Hint: "), "{lines}");
+    assert!(!lines.contains("[2]"), "{lines}");
+    assert_eq!(structured(&result)["failed"], 1);
 }
