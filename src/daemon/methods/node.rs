@@ -53,7 +53,9 @@ pub const CLICK_NODE: MethodDef = MethodDef {
         })
     },
     mcp: ToolMeta::new(
-        "Click the center of an accessibility node by ref. Fails with STALE_REF if the node changed since the snapshot.",
+        "Click the center of an accessibility node by ref. Fails with STALE_REF if the node changed \
+         since the snapshot: take a fresh one. Returning is not proof: verify with tree_diff, a \
+         wait_for_* call or a capture.",
     )
     .params(
         || {
@@ -84,7 +86,9 @@ pub const NODE_ACTION: MethodDef = MethodDef {
         })
     },
     mcp: ToolMeta::new(
-        "Invoke an AT-SPI2 action (default: the primary one) on an accessibility node by ref.",
+        "Invoke an AT-SPI2 action (default: the primary one) on an accessibility node by ref. Fails \
+         with STALE_REF if the node changed since the snapshot: take a fresh one. Returning is not \
+         proof: verify with tree_diff, a wait_for_* call or a capture.",
     )
     .params(
         || {

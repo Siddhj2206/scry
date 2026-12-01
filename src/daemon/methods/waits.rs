@@ -146,7 +146,7 @@ pub const WAIT_FOR_WINDOW: MethodDef = MethodDef {
     scope: Scope::Workspace { mutating: false },
     run: |call| Box::pin(wait_for_window(call)),
     mcp: ToolMeta::new(
-        "Block until a window matching every given criterion is mapped (event-driven; never sleep instead).",
+        "Block until a window matching every given criterion is mapped. Event-driven: never sleep instead.",
     )
     .params(
         || {
@@ -273,7 +273,8 @@ pub const WAIT_FOR_COMMIT: MethodDef = MethodDef {
     scope: Scope::Workspace { mutating: false },
     run: |call| Box::pin(wait_for_commit(call)),
     mcp: ToolMeta::new(
-        "Block until a surface commit newer than after_seq lands, optionally for one window.",
+        "Block until a surface commit newer than after_seq lands, optionally for one window. \
+         Event-driven: never sleep instead.",
     )
     .params(
         || {
@@ -360,7 +361,8 @@ pub const WAIT_FOR_IDLE: MethodDef = MethodDef {
     scope: Scope::Workspace { mutating: false },
     run: |call| Box::pin(wait_for_idle(call)),
     mcp: ToolMeta::new(
-        "Block until the workspace has had no compositor events for quiet_ms.",
+        "Block until the workspace has had no compositor events for quiet_ms. \
+         Event-driven: never sleep instead.",
     )
     .params(
         || {

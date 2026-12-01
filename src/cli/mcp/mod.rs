@@ -168,7 +168,7 @@ impl ServerHandler for Proxy {
         // id; returning a tool result (not an error) keeps its log quiet.
         tokio::select! {
             outcome = self.daemon.call(&request.name, params) => {
-                Ok(result::shape(outcome).into())
+                Ok(result::shape(&request.name, outcome).into())
             }
             () = context.ct.cancelled() => {
                 Ok(CallToolResult::error(vec![ContentBlock::text("cancelled")]).into())
