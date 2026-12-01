@@ -32,7 +32,32 @@ use daemon::DaemonLink;
 
 /// `scry mcp` options.
 #[derive(Args, Debug, Clone, Default)]
-pub struct McpArgs {}
+pub struct McpArgs {
+    /// The tool surface to serve: `typed` (one tool per verb), `compact`
+    /// (`status`, `workspaces`, `execute`) or `all`. Default: chosen by the
+    /// daemon from the client's name (typed for every client today).
+    #[arg(long, env = "SCRY_MCP_TOOLS", value_enum, value_name = "SURFACE")]
+    pub tools: Option<ToolSurface>,
+}
+
+/// `--tools` values: the daemon's surface names.
+#[derive(clap::ValueEnum, Debug, Clone, Copy)]
+pub enum ToolSurface {
+    Typed,
+    Compact,
+    All,
+}
+
+impl ToolSurface {
+    /// The wire name `tool_catalog` takes.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Typed => "typed",
+            Self::Compact => "compact",
+            Self::All => "all",
+        }
+    }
+}
 
 /// The tool catalog the daemon served for this connection's client.
 #[derive(Deserialize)]
@@ -45,15 +70,18 @@ struct Catalog {
 #[derive(Clone)]
 struct Proxy {
     daemon: DaemonLink,
+    /// The `--tools` override forwarded to `tool_catalog`.
+    surface: Option<ToolSurface>,
     /// Fetched once per connection: the tool list is static
     /// (`listChanged: false`). Failures are not cached.
     catalog: Arc<OnceCell<Catalog>>,
 }
 
 impl Proxy {
-    fn new(daemon: DaemonLink) -> Self {
+    fn new(daemon: DaemonLink, surface: Option<ToolSurface>) -> Self {
         Self {
             daemon,
+            surface,
             catalog: Arc::new(OnceCell::new()),
         }
     }
@@ -64,7 +92,13 @@ impl Proxy {
             .get_or_try_init(|| async {
                 let reply = self
                     .daemon
-                    .call("tool_catalog", json!({"client": client}))
+                    .call(
+                        "tool_catalog",
+                        json!({
+                            "client": client,
+                            "surface": self.surface.map(ToolSurface::name),
+                        }),
+                    )
                     .await?;
                 serde_json::from_value(reply)
                     .map_err(|err| Failure::Protocol(format!("malformed tool catalog: {err}")))
@@ -178,7 +212,7 @@ impl ServerHandler for Proxy {
 }
 
 /// Runs `scry mcp` over stdio until the client closes stdin.
-pub fn run(target: DaemonTarget, _args: &McpArgs) -> i32 {
+pub fn run(target: DaemonTarget, args: &McpArgs) -> i32 {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -197,7 +231,7 @@ pub fn run(target: DaemonTarget, _args: &McpArgs) -> i32 {
         }
     };
     let code = runtime.block_on(async {
-        let proxy = Proxy::new(DaemonLink::new(target));
+        let proxy = Proxy::new(DaemonLink::new(target), args.tools);
         match proxy.serve(rmcp::transport::stdio_pipes()).await {
             Ok(running) => {
                 if let Err(err) = running.waiting().await {

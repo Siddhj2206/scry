@@ -120,6 +120,8 @@ pub const METHODS: &[MethodDef] = &[
     crate::daemon::methods::portal::SCRIPT_CLEAR,
     crate::daemon::methods::portal::HISTORY,
     crate::daemon::methods::status::STATUS,
+    crate::daemon::methods::compact::WORKSPACES,
+    crate::daemon::methods::compact::EXECUTE,
     crate::daemon::catalog::TOOL_CATALOG,
 ];
 

@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::cli::{
     client::Failure,
-    format::{self, Outcome, Verb},
+    format::{self, Verb},
 };
 
 /// Shapes one tool call's outcome.
@@ -30,27 +30,95 @@ pub fn shape(tool: &str, outcome: Result<Value, Failure>) -> CallToolResult {
 
 fn success(tool: &str, payload: Value) -> CallToolResult {
     let verb = Verb::from_name(tool);
-    if let Some(verb @ (Verb::CaptureWindow | Verb::CaptureWorkspace)) = verb {
-        return capture(verb, &payload);
+    if verb == Some(Verb::Execute) {
+        return execute(payload);
     }
-    let text = match verb {
-        // No dedicated compact rendering (the CLI pretty-prints these).
-        None | Some(Verb::GetChangesSince | Verb::ClipboardGet) => payload.to_string(),
-        Some(verb) => format::render(verb, &payload, &Outcome::Default),
-    };
+    if let Some(verb @ (Verb::CaptureWindow | Verb::CaptureWorkspace)) = verb {
+        return match capture(verb, &payload) {
+            Ok((summary, image)) => {
+                CallToolResult::success(vec![ContentBlock::text(summary), image])
+            }
+            Err(failure) => error(failure),
+        };
+    }
+    let text = format::render_tool(tool, &payload);
     let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
     result.structured_content = Some(payload);
     result
 }
 
-/// A capture as image content plus a one-line summary.
-fn capture(verb: Verb, payload: &Value) -> CallToolResult {
+/// An `execute` batch: each step's compact text in order, capture steps
+/// as image content, and the failing step (if any) with its hint, making
+/// the whole result an error. The payload is the `structuredContent`
+/// unless an image is present (see the module docs).
+fn execute(payload: Value) -> CallToolResult {
+    let mut content: Vec<ContentBlock> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    let mut has_image = false;
+    let steps = payload["steps"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    for step in steps {
+        let head = format::step_head(step);
+        if let Some(failure) = format::step_error(step) {
+            let mut line = format!("{head} failed: {failure}");
+            if let Some(hint) = step["error"]["name"].as_str().and_then(hint) {
+                line.push_str("\nHint: ");
+                line.push_str(hint);
+            }
+            lines.push(line);
+            continue;
+        }
+        let tool = step["tool"].as_str().unwrap_or_default();
+        let result = &step["result"];
+        match Verb::from_name(tool) {
+            Some(verb @ (Verb::CaptureWindow | Verb::CaptureWorkspace)) => {
+                match capture(verb, result) {
+                    Ok((summary, image)) => {
+                        // The summary joins the text; the image follows it.
+                        lines.push(format!("{head}: {summary}"));
+                        content.push(ContentBlock::text(lines.join("\n")));
+                        lines.clear();
+                        content.push(image);
+                        has_image = true;
+                    }
+                    Err(failure) => lines.push(format!("{head}: {}", describe(&failure))),
+                }
+            }
+            _ => lines.push(format!("{head}: {}", format::render_tool(tool, result))),
+        }
+    }
+    if !lines.is_empty() {
+        content.push(ContentBlock::text(lines.join("\n")));
+    }
+    let mut result = if payload["failed"].is_null() {
+        CallToolResult::success(content)
+    } else {
+        CallToolResult::error(content)
+    };
+    if !has_image {
+        result.structured_content = Some(payload);
+    }
+    result
+}
+
+fn describe(failure: &Failure) -> String {
+    match failure {
+        Failure::Rpc(err) => err.message.clone(),
+        Failure::Transport(err) => err.to_string(),
+        Failure::Protocol(msg) => msg.clone(),
+    }
+}
+
+/// A capture as a one-line summary plus image content.
+fn capture(verb: Verb, payload: &Value) -> Result<(String, ContentBlock), Failure> {
     let format = payload["format"].as_str().unwrap_or("png");
     let data = payload["data"].as_str().unwrap_or_default();
     let bytes = match BASE64.decode(data) {
         Ok(bytes) if !bytes.is_empty() => bytes,
         _ => {
-            return error(Failure::Protocol(format!(
+            return Err(Failure::Protocol(format!(
                 "{} returned no decodable image data",
                 verb.name()
             )));
@@ -70,10 +138,10 @@ fn capture(verb: Verb, payload: &Value) -> CallToolResult {
         payload["height"],
         bytes.len(),
     );
-    CallToolResult::success(vec![
-        ContentBlock::text(summary),
+    Ok((
+        summary,
         ContentBlock::image(data, format!("image/{format}")),
-    ])
+    ))
 }
 
 /// An `isError` result whose text starts with the error's code name.
@@ -127,7 +195,8 @@ fn hint(name: &str) -> Option<&'static str> {
              create a workspace without readOnly to act."
         }
         "UNKNOWN_WORKSPACE" => {
-            "call workspace_list to see existing workspaces, or workspace_create to make one."
+            "call workspace_list to see existing workspaces, or workspace_create to make one \
+             (on the compact surface: workspaces with action \"list\" or \"create\")."
         }
         "TIMEOUT" => {
             "the condition was not met in time; call status to see workspace state, then retry with a \
@@ -198,7 +267,8 @@ mod tests {
             (
                 rpc(code::UNKNOWN_WORKSPACE, "no workspace \"w\""),
                 "UNKNOWN_WORKSPACE",
-                &["workspace_list", "workspace_create"],
+                // Typed tools, and the compact surface's `workspaces`.
+                &["workspace_list", "workspace_create", "workspaces"],
             ),
             (rpc(code::TIMEOUT, "timed out"), "TIMEOUT", &["status"]),
             (
