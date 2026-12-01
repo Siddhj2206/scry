@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::daemon::{
+    catalog::ToolMeta,
     process::SpawnSpec,
     protocol::ErrorResponse,
     registry::Workspace,
@@ -26,6 +27,21 @@ pub const SPAWN_APP: MethodDef = MethodDef {
             spawn_app(ws, call.params).await
         })
     },
+    mcp: ToolMeta::new(
+        "Spawn a program inside the workspace with WAYLAND_DISPLAY, D-Bus and AT-SPI2 wired to it. Follow with wait_for_window.",
+    )
+    .params(
+        || {
+            json!({
+                "program": {"type": "string", "description": "Executable name or path."},
+                "args": {"type": "array", "items": {"type": "string"}, "description": "Command-line arguments."},
+                "cwd": {"type": "string", "description": "Working directory."},
+                "env": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Extra environment variables."}
+            })
+        },
+        &["program"],
+    )
+    .open_world(),
 };
 
 #[derive(Deserialize)]

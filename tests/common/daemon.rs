@@ -208,3 +208,29 @@ impl RpcClient {
         Value::from(self.next_id)
     }
 }
+
+/// The workspace's in-flight wait count as the daemon reports it.
+pub fn active_waits(rpc: &mut RpcClient, workspace: &str) -> u64 {
+    rpc.call("workspace_list", json!({}))["workspaces"]
+        .as_array()
+        .expect("workspaces list")
+        .iter()
+        .find(|w| w["id"] == workspace)
+        .map(|w| w["active_waits"].as_u64().unwrap_or(0))
+        .unwrap_or(0)
+}
+
+/// Bounded wait on genuinely asynchronous daemon state (a wait verb
+/// registering or cancelling): the observed transition is real server
+/// work, so polling the reported counter is waiting, not simulated
+/// synchronization.
+pub fn until_active_waits(rpc: &mut RpcClient, workspace: &str, expected: u64) {
+    let deadline = std::time::Instant::now() + RPC_TIMEOUT;
+    while active_waits(rpc, workspace) != expected {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "active_waits for {workspace:?} never reached {expected}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

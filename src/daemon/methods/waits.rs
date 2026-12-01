@@ -17,7 +17,9 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     CompositorEvent, Seq, WindowId, WindowInfo,
     daemon::{
-        LIVENESS_INTERVAL, now_ms, pid_alive,
+        LIVENESS_INTERVAL,
+        catalog::{ToolMeta, schema},
+        now_ms, pid_alive,
         protocol::{ErrorResponse, code},
         registry::{Workspace, commit_seq},
         router::{Call, MethodDef, Scope},
@@ -143,6 +145,21 @@ pub const WAIT_FOR_WINDOW: MethodDef = MethodDef {
     name: "wait_for_window",
     scope: Scope::Workspace { mutating: false },
     run: |call| Box::pin(wait_for_window(call)),
+    mcp: ToolMeta::new(
+        "Block until a window matching every given criterion is mapped. Event-driven: never sleep instead.",
+    )
+    .params(
+        || {
+            json!({
+                "app_id": {"type": "string", "description": "Exact xdg app_id."},
+                "title": {"type": "string", "description": "Title to match."},
+                "title_match": {"type": "string", "enum": ["substring", "exact"], "description": "How title matches (default substring)."},
+                "pid": {"type": "integer", "minimum": 0, "description": "Pid of the owning client, e.g. from spawn_app."},
+                "timeout_ms": schema::timeout_ms()
+            })
+        },
+        &[],
+    ),
 };
 
 #[derive(Deserialize)]
@@ -255,6 +272,20 @@ pub const WAIT_FOR_COMMIT: MethodDef = MethodDef {
     name: "wait_for_commit",
     scope: Scope::Workspace { mutating: false },
     run: |call| Box::pin(wait_for_commit(call)),
+    mcp: ToolMeta::new(
+        "Block until a surface commit newer than after_seq lands, optionally for one window. \
+         Event-driven: never sleep instead.",
+    )
+    .params(
+        || {
+            json!({
+                "after_seq": {"type": "integer", "minimum": 0, "description": "Only commits newer than this seq (default 0)."},
+                "window": schema::window("Window id from list_windows or wait_for_window."),
+                "timeout_ms": schema::timeout_ms()
+            })
+        },
+        &[],
+    ),
 };
 
 #[derive(Deserialize)]
@@ -329,6 +360,19 @@ pub const WAIT_FOR_IDLE: MethodDef = MethodDef {
     name: "wait_for_idle",
     scope: Scope::Workspace { mutating: false },
     run: |call| Box::pin(wait_for_idle(call)),
+    mcp: ToolMeta::new(
+        "Block until the workspace has had no compositor events for quiet_ms. \
+         Event-driven: never sleep instead.",
+    )
+    .params(
+        || {
+            json!({
+                "quiet_ms": {"type": "integer", "minimum": 0, "description": "Required quiet period in milliseconds (default 250)."},
+                "timeout_ms": schema::timeout_ms()
+            })
+        },
+        &[],
+    ),
 };
 
 #[derive(Deserialize)]

@@ -77,9 +77,60 @@ pub enum Verb {
     PortalHistory,
     /// `status`.
     Status,
+    /// `workspaces` (compact surface).
+    Workspaces,
+    /// `execute` (compact surface).
+    Execute,
+    /// `tool_catalog`.
+    ToolCatalog,
 }
 
 impl Verb {
+    /// Every verb (a test checks this against the daemon's `METHODS`).
+    pub const ALL: &[Self] = &[
+        Self::WorkspaceCreate,
+        Self::WorkspaceList,
+        Self::WorkspaceClose,
+        Self::OutputAdd,
+        Self::OutputList,
+        Self::OutputRemove,
+        Self::SpawnApp,
+        Self::ListWindows,
+        Self::PlaceWindow,
+        Self::CaptureWindow,
+        Self::CaptureWorkspace,
+        Self::GetDamage,
+        Self::Click,
+        Self::Drag,
+        Self::TypeText,
+        Self::KeyCombo,
+        Self::ClipboardGet,
+        Self::ClipboardSet,
+        Self::WaitForWindow,
+        Self::WaitForCommit,
+        Self::WaitForIdle,
+        Self::GetTree,
+        Self::TreeFind,
+        Self::TreeDiff,
+        Self::ClickNode,
+        Self::NodeAction,
+        Self::GetChangesSince,
+        Self::MarkSet,
+        Self::MarkList,
+        Self::PortalScriptSet,
+        Self::PortalScriptClear,
+        Self::PortalHistory,
+        Self::Status,
+        Self::Workspaces,
+        Self::Execute,
+        Self::ToolCatalog,
+    ];
+
+    /// The verb whose wire method is `name`, if the CLI knows it.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|verb| verb.name() == name)
+    }
+
     /// The JSON-RPC method name sent on the wire.
     pub fn name(self) -> &'static str {
         match self {
@@ -116,6 +167,9 @@ impl Verb {
             Self::PortalScriptClear => "portal_script_clear",
             Self::PortalHistory => "portal_history",
             Self::Status => "status",
+            Self::Workspaces => "workspaces",
+            Self::Execute => "execute",
+            Self::ToolCatalog => "tool_catalog",
         }
     }
 }
@@ -135,8 +189,9 @@ pub enum Outcome {
     ClipboardGet,
 }
 
-/// The human-readable rendering of one verb's result envelope.
-pub fn render(verb: Verb, r: &Value, outcome: &Outcome) -> String {
+/// The human-readable rendering of one verb's result envelope; `request`
+/// is the params the verb was called with.
+pub fn render(verb: Verb, request: &Value, r: &Value, outcome: &Outcome) -> String {
     let seq = r["seq"].as_u64();
     let at = seq.map(|s| format!(" (seq {s})")).unwrap_or_default();
     match verb {
@@ -272,24 +327,13 @@ pub fn render(verb: Verb, r: &Value, outcome: &Outcome) -> String {
             )
         }
         Verb::CaptureWindow | Verb::CaptureWorkspace => {
-            let subject = if verb == Verb::CaptureWindow {
-                format!("window {}", r["window_id"])
-            } else {
-                format!("output {:?}", r["output"].as_str().unwrap_or("?"))
+            let note = match outcome {
+                Outcome::Capture { out: Some(path) } => format!(", wrote {}", path.display()),
+                Outcome::Capture { out: None } => " (use --out FILE to save)".to_string(),
+                // An `execute` step: no `--out` there, only the JSON payload.
+                _ => " (image data in --json output)".to_string(),
             };
-            let size = result_data_len(r);
-            let written = match outcome {
-                Outcome::Capture { out: Some(path) } => {
-                    format!(", wrote {}", path.display())
-                }
-                _ => " (use --out FILE to save)".to_string(),
-            };
-            format!(
-                "captured {subject}: {}x{} {}, {size} bytes{written}{at}",
-                r["width"],
-                r["height"],
-                r["format"].as_str().unwrap_or("?"),
-            )
+            capture_summary(verb, r, result_data_len(r), &note)
         }
         Verb::GetDamage => {
             let entries = r["damage"].as_array();
@@ -446,7 +490,106 @@ pub fn render(verb: Verb, r: &Value, outcome: &Outcome) -> String {
         Verb::PortalHistory => format_portal_history(r),
         Verb::Status => format_status(r),
         Verb::ClipboardGet => serde_json::to_string_pretty(r).unwrap_or_default(),
+        // `workspaces` returns whichever workspace verb its action forwards to.
+        Verb::Workspaces => {
+            let forwarded = match request["action"].as_str() {
+                Some("create") => Verb::WorkspaceCreate,
+                Some("close") => Verb::WorkspaceClose,
+                _ => Verb::WorkspaceList,
+            };
+            render(forwarded, &Value::Null, r, outcome)
+        }
+        Verb::Execute => r["steps"]
+            .as_array()
+            .map(|steps| steps.iter().map(render_step).collect::<Vec<_>>().join("\n"))
+            .unwrap_or_default(),
+        Verb::ToolCatalog => {
+            let tools = r["tools"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let mut out = format!(
+                "surface {}: {} tools",
+                r["surface"].as_str().unwrap_or("?"),
+                tools.len()
+            );
+            for tool in tools {
+                out.push_str("\n  ");
+                out.push_str(tool["name"].as_str().unwrap_or("?"));
+            }
+            out
+        }
     }
+}
+
+/// The compact text rendering of one tool's result, by tool name and call
+/// arguments: the verb's human line where it has one, compact JSON
+/// otherwise.
+pub fn render_tool(tool: &str, args: &Value, payload: &Value) -> String {
+    match Verb::from_name(tool) {
+        // No dedicated compact rendering (the CLI pretty-prints these).
+        None | Some(Verb::GetChangesSince | Verb::ClipboardGet) => payload.to_string(),
+        Some(verb) => render(verb, args, payload, &Outcome::Default),
+    }
+}
+
+/// One `execute` step as text: `[<index>] <tool>: <compact rendering>`,
+/// or `[<index>] <tool> failed: <NAME>: <message>`.
+pub fn render_step(step: &Value) -> String {
+    let head = step_head(step);
+    match step_error(step) {
+        Some(error) => format!("{head} failed: {error}"),
+        None => format!(
+            "{head}: {}",
+            // Steps never name `workspaces`, the one verb keyed on its args.
+            render_tool(
+                step["tool"].as_str().unwrap_or("?"),
+                &Value::Null,
+                &step["result"]
+            )
+        ),
+    }
+}
+
+/// `captured <subject>: <W>x<H> <format>, <N> bytes<note> (seq S)`: the
+/// one-line capture summary the CLI and MCP share. `bytes` is the decoded
+/// image size.
+pub fn capture_summary(verb: Verb, r: &Value, bytes: usize, note: &str) -> String {
+    let subject = if verb == Verb::CaptureWindow {
+        format!("window {}", r["window_id"])
+    } else {
+        format!("output {:?}", r["output"].as_str().unwrap_or("?"))
+    };
+    let at = r["seq"]
+        .as_u64()
+        .map(|s| format!(" (seq {s})"))
+        .unwrap_or_default();
+    format!(
+        "captured {subject}: {}x{} {}, {bytes} bytes{note}{at}",
+        r["width"],
+        r["height"],
+        r["format"].as_str().unwrap_or("?"),
+    )
+}
+
+/// `[<index>] <tool>`: how an `execute` step is named in text.
+pub fn step_head(step: &Value) -> String {
+    format!(
+        "[{}] {}",
+        step["index"],
+        step["tool"].as_str().unwrap_or("?")
+    )
+}
+
+/// A failed `execute` step's `<NAME>: <message>`, or `None` if it
+/// succeeded.
+fn step_error(step: &Value) -> Option<String> {
+    if step["ok"].as_bool() != Some(false) {
+        return None;
+    }
+    let error = &step["error"];
+    Some(format!(
+        "{}: {}",
+        error["name"].as_str().unwrap_or("ERROR"),
+        error["message"].as_str().unwrap_or_default()
+    ))
 }
 
 /// The friendly name of a portal `Response` code.
@@ -815,4 +958,43 @@ fn format_status(r: &Value) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// `Verb::ALL` lists every registered Control API verb, once.
+    #[test]
+    fn verbs_cover_every_registered_method() {
+        let mut names: Vec<&str> = Verb::ALL.iter().map(|verb| verb.name()).collect();
+        let mut methods: Vec<&str> = scry::daemon::router::METHODS
+            .iter()
+            .map(|def| def.name)
+            .collect();
+        names.sort_unstable();
+        methods.sort_unstable();
+        assert_eq!(names, methods);
+    }
+
+    /// A capture step inside `scry execute` cannot be saved with `--out`
+    /// (execute has none), so its line points at `--json` instead.
+    #[test]
+    fn execute_capture_step_does_not_offer_out() {
+        let result = json!({"steps": [{
+            "index": 0,
+            "tool": "capture_workspace",
+            "ok": true,
+            "result": {"output": "HEADLESS-1", "width": 2, "height": 1, "format": "png", "data": "AAAA"},
+        }], "failed": null});
+        let text = render(Verb::Execute, &Value::Null, &result, &Outcome::Default);
+        assert!(
+            text.starts_with("[0] capture_workspace: captured output"),
+            "{text}"
+        );
+        assert!(!text.contains("--out"), "{text}");
+        assert!(text.contains("--json"), "{text}");
+    }
 }

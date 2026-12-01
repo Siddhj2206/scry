@@ -7,13 +7,26 @@ edition = "2024"
 atspi = { version = "0.30", default-features = false, features = [
     "proxies",
 ] }
+# `scry mcp --http`: plain HTTP/1.1, no TLS (pure Rust).
+axum = { version = "0.8", default-features = false, features = [
+    "http1",
+    "tokio",
+] }
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
+http-body = "1"
 image = { version = "0.25", default-features = false, features = [
     "png",
     "webp",
 ] }
 libc = "0.2"
+# MCP server for `scry mcp`. Pure Rust: rmcp's TLS features (ring/openssl)
+# stay off so libxkbcommon remains the only C dependency.
+rmcp = { version = "3.12", default-features = false, features = [
+    "server",
+    "transport-io",
+    "transport-streamable-http-server",
+] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 smithay = { version = "0.7", default-features = false, features = [
@@ -41,6 +54,14 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 zbus = "5.5"
 
 [dev-dependencies]
+# Test MCP client driving the real `scry mcp` binary.
+rmcp = { version = "3.12", default-features = false, features = [
+    "client",
+    "transport-child-process",
+    "transport-streamable-http-client-reqwest",
+] }
+# Raw HTTP requests against `scry mcp --http`; plain HTTP only (no TLS).
+reqwest = { version = "0.13", default-features = false }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = [
     "client",

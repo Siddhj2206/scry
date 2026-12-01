@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::daemon::{
     DaemonContext,
+    catalog::ToolMeta,
     protocol::{ErrorResponse, Request, code},
     registry::Workspace,
 };
@@ -21,7 +22,10 @@ use crate::daemon::{
 #[derive(Debug, Clone, Copy)]
 pub enum Scope {
     /// Operates on the daemon as a whole (`workspace_list`, `status`, …).
-    Daemon,
+    Daemon {
+        /// Whether the verb changes daemon state (`workspace_create`).
+        mutating: bool,
+    },
     /// Operates inside one workspace: the `workspace` param is resolved to
     /// a live workspace and `mutating` verbs are rejected on `readOnly`
     /// workspaces before the handler ever runs.
@@ -29,6 +33,15 @@ pub enum Scope {
         /// Whether the verb mutates workspace state.
         mutating: bool,
     },
+}
+
+impl Scope {
+    /// Whether the verb mutates state (the source of `readOnlyHint`).
+    pub fn mutating(self) -> bool {
+        match self {
+            Self::Daemon { mutating } | Self::Workspace { mutating } => mutating,
+        }
+    }
 }
 
 /// The future a handler returns.
@@ -60,6 +73,17 @@ pub struct Call {
     pub peer_pid: Option<u32>,
 }
 
+impl Call {
+    /// The connection context this call arrived on, for forwarding nested
+    /// requests through [`dispatch`].
+    pub fn conn(&self) -> RequestContext {
+        RequestContext {
+            cancel: self.cancel.clone(),
+            peer_pid: self.peer_pid,
+        }
+    }
+}
+
 /// One registered control verb.
 pub struct MethodDef {
     /// The JSON-RPC `method` name.
@@ -68,6 +92,8 @@ pub struct MethodDef {
     pub scope: Scope,
     /// The handler for one request.
     pub run: fn(Call) -> HandlerFuture<'static>,
+    /// MCP tool metadata: description, input schema and annotation hints.
+    pub mcp: ToolMeta,
 }
 
 /// All registered verbs. Follow-on milestones append their own entries.
@@ -105,6 +131,9 @@ pub const METHODS: &[MethodDef] = &[
     crate::daemon::methods::portal::SCRIPT_CLEAR,
     crate::daemon::methods::portal::HISTORY,
     crate::daemon::methods::status::STATUS,
+    crate::daemon::methods::compact::WORKSPACES,
+    crate::daemon::methods::compact::EXECUTE,
+    crate::daemon::catalog::TOOL_CATALOG,
 ];
 
 /// Dispatches one request to its verb and wraps the payload in the standard
@@ -132,7 +161,7 @@ pub async fn dispatch(
     // Workspace scoping resolves the target and applies the readOnly gate
     // before any handler logic runs.
     let workspace = match def.scope {
-        Scope::Daemon => None,
+        Scope::Daemon { .. } => None,
         Scope::Workspace { mutating } => {
             let id = workspace_param(&params)?;
             let ws = ctx.registry.get(&id)?;

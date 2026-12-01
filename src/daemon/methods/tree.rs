@@ -20,6 +20,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::daemon::{
+    catalog::{ToolMeta, schema},
     methods::a11y_common::{
         capture_limits, limits_json, observe_capture, resolve_ref, window_filter,
     },
@@ -42,6 +43,24 @@ pub const GET_TREE: MethodDef = MethodDef {
             get_tree(ws, call).await
         })
     },
+    mcp: ToolMeta::new(
+        "Snapshot the fused window and AT-SPI2 accessibility tree. Nodes carry eN refs to act on with \
+         click_node or node_action. Full trees are large: prefer tree_find to locate nodes and tree_diff \
+         to see what changed.",
+    )
+    .params(
+        || {
+            json!({
+                "window": schema::window("Only this window."),
+                "root_ref": {"type": "string", "description": "Only the subtree under this eN ref."},
+                "snapshot": schema::snapshot("Snapshot root_ref belongs to (default: the latest)."),
+                "max_depth": {"type": "integer", "minimum": 1, "description": "Deepest tree level to include."},
+                "max_nodes": {"type": "integer", "minimum": 1, "description": "Most nodes to include before truncating."},
+                "deadline_ms": schema::deadline_ms("Bound on the AT-SPI2 walk in milliseconds.")
+            })
+        },
+        &[],
+    ),
 };
 
 async fn get_tree(ws: Arc<Workspace>, call: Call) -> Result<Value, ErrorResponse> {

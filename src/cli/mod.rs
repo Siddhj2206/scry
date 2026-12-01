@@ -9,6 +9,7 @@
 
 mod client;
 mod format;
+mod mcp;
 
 use std::{
     io::Write as _,
@@ -31,6 +32,23 @@ const EXIT_USAGE: i32 = 2;
 /// Exit status: the daemon could not be reached.
 const EXIT_NO_DAEMON: i32 = 3;
 
+/// The agent-guide section of `scry --help`: the same points `scry mcp`
+/// serves as typed-surface `instructions`, one bullet each. Tool names are
+/// Control API verbs (the CLI subcommands drive the same verbs).
+fn agent_guide_help() -> String {
+    let mut help = String::from(
+        "Agent guide (also served by `scry mcp` as MCP instructions):\n  \
+         Names like spawn_app or workspace_create are MCP tool and Control API verb names;\n  \
+         on the CLI the same verbs are subcommands (e.g. `scry spawn`, `scry workspace create`).\n",
+    );
+    for point in scry::daemon::guide::GUIDE {
+        help.push_str("  - ");
+        help.push_str(point.typed);
+        help.push('\n');
+    }
+    help
+}
+
 /// `scry` — thin CLI over the scry daemon's Unix-socket JSON-RPC API.
 #[derive(Parser)]
 #[command(
@@ -39,7 +57,8 @@ const EXIT_NO_DAEMON: i32 = 3;
     about = "headless Wayland compositor control CLI",
     long_about = "A thin, stateless proxy over the scry daemon's Unix-socket JSON-RPC API.\n\
                   Every command connects, issues one verb and exits; the daemon owns\n\
-                  all workspace, compositor and process state."
+                  all workspace, compositor and process state.",
+    after_long_help = agent_guide_help()
 )]
 struct Cli {
     /// Daemon control socket.
@@ -73,6 +92,9 @@ struct Cli {
 enum Commands {
     /// Run the scry daemon in the foreground.
     Daemon,
+    /// Serve the Control API as MCP tools over stdio or HTTP (a stateless proxy
+    /// that auto-starts the daemon like any other command).
+    Mcp(mcp::McpArgs),
     /// Create, list and close workspaces.
     #[command(subcommand)]
     Workspace(WorkspaceCommands),
@@ -128,6 +150,60 @@ enum Commands {
     PortalHistory(PortalHistoryArgs),
     /// Diagnostic status of the daemon and its workspaces.
     Status(StatusArgs),
+    /// List, create or close workspaces (the compact-surface `workspaces`
+    /// tool).
+    Workspaces(WorkspacesArgs),
+    /// Run a batch of tool steps from a JSON file (the compact-surface
+    /// `execute` tool).
+    Execute(ExecuteArgs),
+    /// Show the MCP tool surface and instructions a client would get.
+    ToolCatalog(ToolCatalogArgs),
+}
+
+#[derive(Args)]
+struct WorkspacesArgs {
+    /// What to do.
+    #[arg(value_enum, default_value_t = WorkspacesAction::List)]
+    action: WorkspacesAction,
+    /// The workspace id (create and close).
+    id: Option<String>,
+    /// create: reject mutating verbs (fixed at creation time).
+    #[arg(long)]
+    read_only: bool,
+    /// create: exempt the workspace from idle auto-cleanup.
+    #[arg(long)]
+    keep_open: bool,
+    /// create: idle TTL in milliseconds (overrides the daemon default).
+    #[arg(long, value_name = "MS")]
+    idle_ttl_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum WorkspacesAction {
+    List,
+    Create,
+    Close,
+}
+
+#[derive(Args)]
+struct ExecuteArgs {
+    /// A JSON file holding the steps: an array of `{"tool", "args"}`, or
+    /// `{"steps": [...], "return": "all"|"last"}`. `-` reads stdin.
+    #[arg(long, value_name = "FILE")]
+    file: PathBuf,
+    /// Return only the last step's result (overrides the file's `return`).
+    #[arg(long)]
+    last: bool,
+}
+
+#[derive(Args)]
+struct ToolCatalogArgs {
+    /// The MCP client name to choose the surface for.
+    #[arg(long, value_name = "NAME")]
+    client: Option<String>,
+    /// Force a surface instead of choosing by client.
+    #[arg(long, value_enum)]
+    surface: Option<scry::daemon::catalog::Surface>,
 }
 
 #[derive(Subcommand)]
@@ -716,6 +792,7 @@ pub fn run() -> i32 {
     let cli = Cli::parse();
     match &cli.command {
         Commands::Daemon => run_daemon(&cli),
+        Commands::Mcp(args) => mcp::run(cli.daemon_target(), args),
         _ => run_verb(&cli),
     }
 }
@@ -781,8 +858,8 @@ fn run_verb(cli: &Cli) -> i32 {
         Ok(rpc) => rpc,
         Err(code) => return code,
     };
-    match rpc.call(verb.name(), params) {
-        Ok(result) => report(&outcome, verb, &result, cli.json),
+    match rpc.call(verb.name(), params.clone()) {
+        Ok(result) => report(&outcome, verb, &params, &result, cli.json),
         Err(client::Failure::Rpc(err)) => {
             if cli.json {
                 eprintln!(
@@ -820,16 +897,42 @@ fn run_verb(cli: &Cli) -> i32 {
     }
 }
 
+/// Where a client command finds its daemon, and whether it may start one.
+#[derive(Debug, Clone)]
+pub(crate) struct DaemonTarget {
+    /// The control socket.
+    pub socket: PathBuf,
+    /// The state directory an auto-started daemon uses.
+    pub state_dir: PathBuf,
+    /// Whether to auto-start a daemon when the socket is not listening.
+    pub autostart: bool,
+}
+
+impl Cli {
+    /// Resolves the daemon socket, state dir and auto-start rule.
+    ///
+    /// Auto-start is on by default for the default socket; an explicit
+    /// --socket (or `SCRY_SOCKET`) targets a private daemon and fails fast
+    /// instead. --autostart/--no-autostart override both.
+    fn daemon_target(&self) -> DaemonTarget {
+        DaemonTarget {
+            socket: self.socket.clone().unwrap_or_else(client::default_socket),
+            state_dir: self
+                .state_dir
+                .clone()
+                .unwrap_or_else(client::default_state_dir),
+            autostart: self.autostart || (!self.no_autostart && self.socket.is_none()),
+        }
+    }
+}
+
 /// Connects to the daemon, auto-starting it when allowed.
 fn connect(cli: &Cli, socket: &Path) -> Result<client::Client, i32> {
+    let target = cli.daemon_target();
     match client::Client::connect(socket) {
         Ok(rpc) => return Ok(rpc),
         Err(err) => {
-            // Auto-start is on by default for the default socket; an
-            // explicit --socket/--state-dir targets a private daemon and
-            // fails fast instead. --autostart/--no-autostart override both.
-            let autostart = cli.autostart || (!cli.no_autostart && cli.socket.is_none());
-            if !autostart {
+            if !target.autostart {
                 eprintln!(
                     "scry: cannot connect to daemon at {}: {err}",
                     socket.display()
@@ -839,10 +942,7 @@ fn connect(cli: &Cli, socket: &Path) -> Result<client::Client, i32> {
             }
         }
     }
-    let state_dir = cli
-        .state_dir
-        .clone()
-        .unwrap_or_else(client::default_state_dir);
+    let state_dir = target.state_dir;
     if let Err(msg) = client::autostart_daemon(socket, &state_dir) {
         eprintln!("scry: {msg}");
         return Err(EXIT_NO_DAEMON);
@@ -864,7 +964,7 @@ fn build_request(command: &Commands) -> Result<(Verb, Value, Outcome), String> {
     use Commands as C;
     let ws = |w: &String| json!({"workspace": w});
     Ok(match command {
-        C::Daemon => unreachable!("daemon is dispatched before run_verb"),
+        C::Daemon | C::Mcp(_) => unreachable!("daemon and mcp are dispatched before run_verb"),
         C::Workspace(WorkspaceCommands::Create(args)) => {
             let mut params = json!({
                 "id": args.id,
@@ -1223,6 +1323,65 @@ fn build_request(command: &Commands) -> Result<(Verb, Value, Outcome), String> {
             };
             (Verb::Status, params, Outcome::Default)
         }
+        C::Workspaces(args) => {
+            let params = match args.action {
+                WorkspacesAction::List => json!({"action": "list"}),
+                WorkspacesAction::Create | WorkspacesAction::Close => {
+                    let Some(id) = &args.id else {
+                        return Err("workspaces create/close needs the workspace ID".into());
+                    };
+                    if args.action == WorkspacesAction::Close {
+                        json!({"action": "close", "id": id})
+                    } else {
+                        let mut params = json!({
+                            "action": "create",
+                            "id": id,
+                            "readOnly": args.read_only,
+                            "keepOpen": args.keep_open,
+                        });
+                        if let Some(ttl) = args.idle_ttl_ms {
+                            params["idleTtlMs"] = json!(ttl);
+                        }
+                        params
+                    }
+                }
+            };
+            (Verb::Workspaces, params, Outcome::Default)
+        }
+        C::Execute(args) => {
+            let text = if args.file.as_os_str() == "-" {
+                std::io::read_to_string(std::io::stdin())
+            } else {
+                std::fs::read_to_string(&args.file)
+            }
+            .map_err(|err| format!("cannot read {}: {err}", args.file.display()))?;
+            let file: Value = serde_json::from_str(&text)
+                .map_err(|err| format!("{} is not JSON: {err}", args.file.display()))?;
+            let mut params = match file {
+                Value::Array(_) => json!({"steps": file}),
+                Value::Object(_) => file,
+                _ => {
+                    return Err(format!(
+                        "{} must hold a steps array or {{\"steps\": [...]}}",
+                        args.file.display()
+                    ));
+                }
+            };
+            if args.last {
+                params["return"] = json!("last");
+            }
+            (Verb::Execute, params, Outcome::Default)
+        }
+        C::ToolCatalog(args) => {
+            let mut params = json!({});
+            if let Some(client) = &args.client {
+                params["client"] = json!(client);
+            }
+            if let Some(surface) = args.surface {
+                params["surface"] = json!(surface.name());
+            }
+            (Verb::ToolCatalog, params, Outcome::Default)
+        }
     })
 }
 
@@ -1262,7 +1421,7 @@ fn button_param(arg: &str) -> Value {
 // -- result rendering -----------------------------------------------------------------
 
 /// Prints a successful result per the outcome mode; returns the exit code.
-fn report(outcome: &Outcome, verb: Verb, result: &Value, json_mode: bool) -> i32 {
+fn report(outcome: &Outcome, verb: Verb, params: &Value, result: &Value, json_mode: bool) -> i32 {
     // File output applies in both modes before anything is printed.
     if let Outcome::Capture { out: Some(path) } = outcome {
         let bytes = result["data"]
@@ -1274,9 +1433,15 @@ fn report(outcome: &Outcome, verb: Verb, result: &Value, json_mode: bool) -> i32
             return EXIT_ERROR;
         }
     }
+    // A batch that stopped at a failing step is a failed command.
+    let code = if verb == Verb::Execute && !result["failed"].is_null() {
+        EXIT_ERROR
+    } else {
+        EXIT_OK
+    };
     if json_mode {
         println!("{}", serde_json::to_string(result).unwrap_or_default());
-        return EXIT_OK;
+        return code;
     }
     match outcome {
         Outcome::ClipboardGet => {
@@ -1298,8 +1463,8 @@ fn report(outcome: &Outcome, verb: Verb, result: &Value, json_mode: bool) -> i32
             EXIT_OK
         }
         _ => {
-            println!("{}", format::render(verb, result, outcome));
-            EXIT_OK
+            println!("{}", format::render(verb, params, result, outcome));
+            code
         }
     }
 }

@@ -71,6 +71,16 @@ pub enum Failure {
     Protocol(String),
 }
 
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rpc(err) => write!(f, "{} (code {})", err.message, err.code),
+            Self::Transport(err) => err.fmt(f),
+            Self::Protocol(msg) => f.write_str(msg),
+        }
+    }
+}
+
 /// A blocking JSON-RPC 2.0 client on one control-socket connection.
 ///
 /// Used for exactly one verb per CLI invocation: connect, call, exit.
@@ -96,45 +106,56 @@ impl Client {
     /// (`command_id` + `seq` + the verb's payload).
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
         self.next_id += 1;
-        let id = self.next_id;
-        let request = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        let mut frame = request.to_string().into_bytes();
-        frame.push(b'\n');
+        let frame = request_frame(self.next_id, method, params);
         self.writer.write_all(&frame).map_err(Failure::Transport)?;
         let mut line = String::new();
         let read = self
             .reader
             .read_line(&mut line)
             .map_err(Failure::Transport)?;
-        if read == 0 {
-            return Err(Failure::Transport(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "daemon closed the connection without replying",
-            )));
-        }
-        let response: Value = serde_json::from_str(line.trim_end())
-            .map_err(|err| Failure::Protocol(format!("malformed response frame: {err}")))?;
-        if let Some(error) = response.get("error") {
-            return Err(Failure::Rpc(RpcError {
-                code: error["code"].as_i64().unwrap_or_default(),
-                message: error["message"]
-                    .as_str()
-                    .unwrap_or("unknown error")
-                    .to_string(),
-                data: error.get("data").cloned(),
-            }));
-        }
-        match response.get("result") {
-            Some(result) => Ok(result.clone()),
-            None => Err(Failure::Protocol(format!(
-                "response carries neither result nor error: {response}"
-            ))),
-        }
+        parse_response(&line[..read])
+    }
+}
+
+/// One newline-terminated JSON-RPC request frame.
+pub fn request_frame(id: u64, method: &str, params: Value) -> Vec<u8> {
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    });
+    let mut frame = request.to_string().into_bytes();
+    frame.push(b'\n');
+    frame
+}
+
+/// Decodes one response line into the result envelope or a [`Failure`].
+/// An empty line means the daemon hung up without replying.
+pub fn parse_response(line: &str) -> Result<Value, Failure> {
+    if line.is_empty() {
+        return Err(Failure::Transport(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "daemon closed the connection without replying",
+        )));
+    }
+    let response: Value = serde_json::from_str(line.trim_end())
+        .map_err(|err| Failure::Protocol(format!("malformed response frame: {err}")))?;
+    if let Some(error) = response.get("error") {
+        return Err(Failure::Rpc(RpcError {
+            code: error["code"].as_i64().unwrap_or_default(),
+            message: error["message"]
+                .as_str()
+                .unwrap_or("unknown error")
+                .to_string(),
+            data: error.get("data").cloned(),
+        }));
+    }
+    match response.get("result") {
+        Some(result) => Ok(result.clone()),
+        None => Err(Failure::Protocol(format!(
+            "response carries neither result nor error: {response}"
+        ))),
     }
 }
 

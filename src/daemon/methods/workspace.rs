@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use crate::daemon::{
     DaemonContext,
+    catalog::ToolMeta,
     protocol::ErrorResponse,
     registry::WorkspaceOptions,
     router::{MethodDef, Scope},
@@ -16,15 +17,31 @@ use crate::daemon::{
 /// `workspace_create` — idempotent creation keyed by an agent-chosen slug.
 pub const CREATE: MethodDef = MethodDef {
     name: "workspace_create",
-    scope: Scope::Daemon,
+    scope: Scope::Daemon { mutating: true },
     run: |call| Box::pin(create(call.ctx, call.params)),
+    mcp: ToolMeta::new(
+        "Create an isolated headless Wayland workspace (own compositor, D-Bus and AT-SPI2 buses, portal stub) under an id you choose. Repeating with the same options returns the existing workspace; different options fail with WORKSPACE_CONFLICT.",
+    )
+    .params(
+        || {
+            json!({
+                "workspace": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$", "description": "The id to create, e.g. auth-flow."},
+                "readOnly": {"type": "boolean", "description": "Refuse every mutating tool in this workspace (default false)."},
+                "keepOpen": {"type": "boolean", "description": "Exempt the workspace from idle cleanup (default false)."},
+                "idleTtlMs": {"type": "integer", "minimum": 1, "description": "Idle time before automatic cleanup, in milliseconds."}
+            })
+        },
+        &["workspace"],
+    )
+    .idempotent(),
 };
 
 /// `workspace_list` — every live workspace with its current seq.
 pub const LIST: MethodDef = MethodDef {
     name: "workspace_list",
-    scope: Scope::Daemon,
+    scope: Scope::Daemon { mutating: false },
     run: |call| Box::pin(list(call.ctx)),
+    mcp: ToolMeta::new("List every live workspace with its options, seq and active waits."),
 };
 
 /// `workspace_close` — tear a workspace down (allowed on `readOnly`).
@@ -43,6 +60,10 @@ pub const CLOSE: MethodDef = MethodDef {
             Ok(json!({ "closed": ws.id() }))
         })
     },
+    mcp: ToolMeta::new(
+        "Close a workspace: kill its apps, buses and compositor. Allowed on readOnly workspaces.",
+    )
+    .destructive(),
 };
 
 #[derive(Deserialize)]

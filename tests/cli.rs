@@ -590,3 +590,134 @@ fn cli_is_stateless_and_autostarts_on_default_socket() {
     assert_eq!(out.status.code(), Some(3));
     assert!(stderr(&out).contains("cannot connect to daemon"));
 }
+
+/// `scry --help` carries the agent guide, sentence for sentence the same
+/// one MCP clients get as `instructions` (issue #33).
+#[test]
+fn help_shows_the_agent_guide() {
+    let out = Command::new(env!("CARGO_BIN_EXE_scry"))
+        .arg("--help")
+        .output()
+        .expect("failed to run scry");
+    assert!(out.status.success(), "{}", stderr(&out));
+    let help = stdout(&out);
+    assert!(help.contains("Agent guide"), "{help}");
+    // CLI users know the verbs as subcommands; the guide says what its
+    // snake_case names are.
+    assert!(
+        help.contains("MCP tool and Control API verb names"),
+        "{help}"
+    );
+    for point in scry::daemon::guide::GUIDE {
+        assert!(
+            help.contains(point.typed),
+            "missing {:?}:\n{help}",
+            point.typed
+        );
+    }
+}
+
+// -- compact-surface verbs (issue #34) ----------------------------------------------
+
+/// `scry workspaces` lists (default), creates and closes, in human and
+/// `--json` modes.
+#[test]
+fn cli_workspaces_list_create_close() {
+    let daemon = common::daemon::spawn_daemon();
+    let socket = &daemon.socket_path;
+
+    let out = run(socket, &["workspaces"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "no workspaces");
+
+    let out = run(socket, &["workspaces", "create", "cw", "--keep-open"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).starts_with("workspace \"cw\" created"),
+        "{}",
+        stdout(&out)
+    );
+
+    let listed = run_json(socket, &["workspaces", "list"]);
+    assert_eq!(listed["workspaces"][0]["id"], "cw");
+    assert_eq!(listed["workspaces"][0]["keep_open"], true);
+
+    let out = run(socket, &["workspaces", "close", "cw"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("\"cw\" closed"), "{}", stdout(&out));
+
+    let out = run(socket, &["workspaces", "close"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+}
+
+/// `scry execute --file` runs a steps file (a bare array or
+/// `{steps, return}`) and renders one line per step; a failing step exits
+/// non-zero.
+#[test]
+fn cli_execute_runs_a_steps_file() {
+    let daemon = common::daemon::spawn_daemon();
+    let socket = &daemon.socket_path;
+    let dir = tempfile::tempdir().unwrap();
+
+    let steps = dir.path().join("steps.json");
+    std::fs::write(
+        &steps,
+        r#"[
+            {"tool": "workspace_create", "args": {"workspace": "cx"}},
+            {"tool": "mark_set", "args": {"workspace": "cx", "name": "m1"}}
+        ]"#,
+    )
+    .unwrap();
+    let out = run(socket, &["execute", "--file", steps.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("[0] workspace_create: workspace \"cx\" created"),
+        "{text}"
+    );
+    assert!(text.contains("[1] mark_set: "), "{text}");
+
+    let object = dir.path().join("object.json");
+    std::fs::write(
+        &object,
+        r#"{"steps": [{"tool": "mark_list", "args": {"workspace": "cx"}}], "return": "last"}"#,
+    )
+    .unwrap();
+    let result = run_json(socket, &["execute", "--file", object.to_str().unwrap()]);
+    assert_eq!(result["steps"][0]["result"]["marks"][0]["name"], "m1");
+
+    let failing = dir.path().join("failing.json");
+    std::fs::write(
+        &failing,
+        r#"[{"tool": "list_windows", "args": {"workspace": "nope"}}]"#,
+    )
+    .unwrap();
+    let out = run(socket, &["execute", "--file", failing.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("[0] list_windows failed: UNKNOWN_WORKSPACE: "),
+        "{}",
+        stdout(&out)
+    );
+}
+
+/// `scry tool-catalog` shows a surface's tools; `--json` is the daemon's
+/// catalog.
+#[test]
+fn cli_tool_catalog_shows_a_surface() {
+    let daemon = common::daemon::spawn_daemon();
+    let socket = &daemon.socket_path;
+    let out = run(socket, &["tool-catalog", "--surface", "compact"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.starts_with("surface compact: 3 tools"), "{text}");
+    for tool in ["status", "workspaces", "execute"] {
+        assert!(text.contains(tool), "{text}");
+    }
+    let catalog = run_json(socket, &["tool-catalog", "--client", "claude-code"]);
+    assert_eq!(catalog["surface"], "typed");
+    assert_eq!(
+        catalog["instructions"].as_str(),
+        Some(scry::daemon::guide::typed().as_str())
+    );
+}
