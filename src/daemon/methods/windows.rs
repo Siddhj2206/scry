@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::{
     Rect, WindowId,
     daemon::{
-        catalog::ToolMeta,
+        catalog::{ToolMeta, schema},
         protocol::{ErrorResponse, code},
         registry::Workspace,
         router::{MethodDef, Scope},
@@ -118,7 +118,7 @@ pub const PLACE_WINDOW: MethodDef = MethodDef {
     .params(
         || {
             json!({
-                "window": {"type": "integer", "minimum": 0, "description": "Window id from list_windows."},
+                "window": schema::window("Window id from list_windows."),
                 "x": {"type": "integer", "description": "Logical x."},
                 "y": {"type": "integer", "description": "Logical y."},
                 "width": {"type": "integer", "minimum": 1, "description": "New width (with height)."},
@@ -149,7 +149,7 @@ pub const CAPTURE_WINDOW: MethodDef = MethodDef {
     .params(
         || {
             json!({
-                "window": {"type": "integer", "minimum": 0, "description": "Window id from list_windows."},
+                "window": schema::window("Window id from list_windows."),
                 "format": {"type": "string", "enum": ["png", "webp"], "description": "Image encoding (default png)."}
             })
         },
@@ -204,7 +204,7 @@ pub const GET_DAMAGE: MethodDef = MethodDef {
         || {
             json!({
                 "after_seq": {"type": "integer", "minimum": 0, "description": "Only damage newer than this seq."},
-                "window": {"type": "integer", "minimum": 0, "description": "Window id from list_windows or wait_for_window."}
+                "window": schema::window("Window id from list_windows or wait_for_window.")
             })
         },
         &[],

@@ -51,6 +51,52 @@ pub enum On {
     Both,
 }
 
+/// JSON-schema fragments shared by several verbs' `params`.
+pub mod schema {
+    use serde_json::{Value, json};
+
+    /// A pointer `button` name (default left).
+    pub fn button() -> Value {
+        json!({"type": "string", "enum": ["left", "right", "middle", "side", "extra", "forward", "back", "task"], "description": "Pointer button (default left)."})
+    }
+
+    /// A `window` id.
+    pub fn window(description: &str) -> Value {
+        json!({"type": "integer", "minimum": 0, "description": description})
+    }
+
+    /// A wait's `timeout_ms`.
+    pub fn timeout_ms() -> Value {
+        json!({"type": "integer", "minimum": 1, "description": "Give up with TIMEOUT after this many milliseconds (default 30000)."})
+    }
+
+    /// An AT-SPI2 bound `deadline_ms`.
+    pub fn deadline_ms(description: &str) -> Value {
+        json!({"type": "integer", "minimum": 1, "description": description})
+    }
+
+    /// A node's `ref`.
+    pub fn node_ref() -> Value {
+        json!({"type": "string", "description": "The eN ref from get_tree or tree_find."})
+    }
+
+    /// The `snapshot` a ref belongs to.
+    pub fn snapshot(description: &str) -> Value {
+        json!({"type": "integer", "minimum": 0, "description": description})
+    }
+
+    /// An `{x, y, window?}` point.
+    pub fn point(description: &str) -> Value {
+        json!({
+            "type": "object",
+            "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "window": {"type": "integer", "minimum": 0}},
+            "required": ["x", "y"],
+            "additionalProperties": false,
+            "description": description
+        })
+    }
+}
+
 fn no_params() -> Value {
     json!({})
 }

@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use crate::{
     Error, Reply, SelectionKind, WindowId, WindowInfo,
     daemon::{
-        catalog::ToolMeta,
+        catalog::{ToolMeta, schema},
         protocol::ErrorResponse,
         registry::Workspace,
         router::{MethodDef, Scope},
@@ -45,8 +45,8 @@ pub const CLICK: MethodDef = MethodDef {
             json!({
                 "x": {"type": "number", "description": "X coordinate (window-local when window is given, else global)."},
                 "y": {"type": "number", "description": "Y coordinate (window-local when window is given, else global)."},
-                "window": {"type": "integer", "minimum": 0, "description": "Window id from list_windows or wait_for_window."},
-                "button": {"type": "string", "enum": ["left", "right", "middle", "side", "extra", "forward", "back", "task"], "description": "Pointer button (default left)."},
+                "window": schema::window("Window id from list_windows or wait_for_window."),
+                "button": schema::button(),
                 "count": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Number of clicks (default 1)."}
             })
         },
@@ -72,9 +72,9 @@ pub const DRAG: MethodDef = MethodDef {
     .params(
         || {
             json!({
-                "from": {"type": "object", "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "window": {"type": "integer", "minimum": 0}}, "required": ["x", "y"], "additionalProperties": false, "description": "Start point; window-local when window is given."},
-                "to": {"type": "object", "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "window": {"type": "integer", "minimum": 0}}, "required": ["x", "y"], "additionalProperties": false, "description": "End point; window-local when window is given."},
-                "button": {"type": "string", "enum": ["left", "right", "middle", "side", "extra", "forward", "back", "task"], "description": "Pointer button (default left)."},
+                "from": schema::point("Start point; window-local when window is given."),
+                "to": schema::point("End point; window-local when window is given."),
+                "button": schema::button(),
                 "steps": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Motion events between press and release (default 8)."}
             })
         },
@@ -102,7 +102,7 @@ pub const TYPE_TEXT: MethodDef = MethodDef {
         || {
             json!({
                 "text": {"type": "string", "description": "Text to type."},
-                "window": {"type": "integer", "minimum": 0, "description": "Window id from list_windows or wait_for_window."}
+                "window": schema::window("Window id from list_windows or wait_for_window.")
             })
         },
         &["text"],
@@ -130,7 +130,7 @@ pub const KEY_COMBO: MethodDef = MethodDef {
             json!({
                 "key": {"type": "string", "description": "XKB key name, e.g. Return, Tab, a."},
                 "modifiers": {"type": "array", "items": {"type": "string"}, "description": "Modifiers to hold: ctrl, shift, alt, super."},
-                "window": {"type": "integer", "minimum": 0, "description": "Window id from list_windows or wait_for_window."}
+                "window": schema::window("Window id from list_windows or wait_for_window.")
             })
         },
         &["key"],
