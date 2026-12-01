@@ -15,7 +15,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::daemon::{RPC_TIMEOUT, RpcClient, spawn_daemon};
+use common::{
+    a11y::{self, FakeNode},
+    daemon::{RPC_TIMEOUT, RpcClient, spawn_daemon},
+};
 use serde_json::{Value, json};
 
 /// `workspace_list`'s entry for `id`.
@@ -403,6 +406,54 @@ fn idle_reap_terminates_bus_processes() {
     for pid in pids {
         wait_for_exit(pid);
     }
+}
+
+/// `status` counts the applications registered with the workspace's
+/// AT-SPI2 registry — the at-a-glance "is anything accessible running"
+/// signal — in both the JSON report and the human CLI output.
+#[test]
+fn status_reports_registered_atspi_app_count() {
+    let daemon = spawn_daemon();
+    let mut rpc = RpcClient::connect(&daemon.socket_path);
+
+    rpc.call("workspace_create", json!({"id": "apps"}));
+    // registryd claims its bus name shortly after launch; until then the
+    // count is null with a `registered_apps_error`, never a bogus number.
+    let entry = wait_for_status(&mut rpc, "apps", |entry| {
+        let at_spi = &entry["bus"]["at_spi"];
+        assert!(
+            at_spi["registered_apps"] == 0 || at_spi["registered_apps_error"].is_string(),
+            "fresh workspace: {entry}"
+        );
+        at_spi["registered_apps"] == 0
+    });
+    assert!(entry["bus"]["at_spi"]["registered_apps_error"].is_null());
+
+    let address = entry["bus"]["at_spi"]["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _peer = a11y::serve(
+        &address,
+        &FakeNode::new("fake-app", "application").child(FakeNode::new("Main", "frame")),
+    );
+    let entry = wait_for_status(&mut rpc, "apps", |entry| {
+        entry["bus"]["at_spi"]["registered_apps"] == 1
+    });
+    assert_eq!(entry["healthy"], true, "{entry}");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_scry"))
+        .arg("--socket")
+        .arg(&daemon.socket_path)
+        .arg("status")
+        .output()
+        .expect("failed to run scry");
+    assert!(out.status.success());
+    let rendered = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        rendered.contains("at_spi=running (1 app)"),
+        "human status should count a11y apps: {rendered}"
+    );
 }
 
 #[test]

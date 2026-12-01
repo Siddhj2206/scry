@@ -4,6 +4,7 @@
 //! in [`crate::daemon::router::METHODS`]. New verb families (input, spawn,
 //! waits, diffs) get their own module here.
 
+pub mod a11y_common;
 pub mod changes;
 pub mod input;
 pub mod node;

@@ -153,6 +153,9 @@ pub struct Workspace {
     mark_guard: tokio::sync::Mutex<()>,
     /// Broadcast of every compositor event, for event-driven verbs.
     events: broadcast::Sender<CompositorEvent>,
+    /// Seq of the last event the pump fully published (recent ring,
+    /// change log, broadcast) — the watermark behind [`Self::sync_events`].
+    pumped: tokio::sync::watch::Receiver<Seq>,
     /// Bounded ring of the most recent events, for `wait_for_commit`'s
     /// "already happened" check. Shared with the event-pump thread.
     recent: Arc<Mutex<VecDeque<CompositorEvent>>>,
@@ -215,6 +218,9 @@ impl Workspace {
         let last_active_ms = Arc::new(AtomicU64::new(now_ms()));
         let recent = Arc::new(Mutex::new(VecDeque::new()));
         let change_log = Arc::new(Mutex::new(ChangeLog::new(change_log_capacity)));
+        // The pump owns the only sender: once it exits, `sync_events`
+        // waiters see the channel close instead of hanging.
+        let (pumped_tx, pumped) = tokio::sync::watch::channel(0);
         let pump = {
             let events = events.clone();
             let seq = seq.clone();
@@ -241,7 +247,12 @@ impl Workspace {
                             .record(&event);
                         // No subscribers yet is fine — broadcast for verbs
                         // that need it (wait_*, get_changes_since).
+                        let event_seq = event.seq();
                         let _ = events.send(event);
+                        // Published last: once `pumped` reaches a seq, that
+                        // event is in `recent`, the change log and the
+                        // broadcast.
+                        pumped_tx.send_replace(event_seq);
                     }
                 })
                 .map_err(|err| {
@@ -279,6 +290,7 @@ impl Workspace {
             mark_guard: tokio::sync::Mutex::new(()),
             events,
             recent,
+            pumped,
             processes: ProcessRegistry::new(),
             tree_snapshots: Mutex::new(a11y::SnapshotStore::default()),
             change_log,
@@ -332,6 +344,20 @@ impl Workspace {
     /// only, unlike [`Self::touch`], which also counts commands.
     pub fn last_event_ms(&self) -> u64 {
         self.last_event_ms.load(Ordering::Relaxed)
+    }
+
+    /// Waits until the event pump has published every event the
+    /// compositor emitted before this call — read-your-writes for the
+    /// recent-event ring. Without it, a client that committed and
+    /// round-tripped can race the pump thread and see a stale "latest
+    /// commit" (the pump lags under load).
+    pub async fn sync_events(&self) -> Result<(), ErrorResponse> {
+        let target = self.call(|handle| handle.last_event_seq()).await?.value;
+        let mut pumped = self.pumped.clone();
+        // A closed channel means the pump (and compositor) are gone:
+        // nothing more will arrive, so there is nothing to wait for.
+        let _ = pumped.wait_for(|&seq| seq >= target).await;
+        Ok(())
     }
 
     /// The highest `seq` of a retained commit newer than `after_seq` (and

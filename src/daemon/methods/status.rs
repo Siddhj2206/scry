@@ -2,11 +2,13 @@
 //! is unhealthy, and what to do next.
 //!
 //! The report aggregates daemon metadata (uptime, socket, state dir),
-//! per-workspace compositor liveness, outputs, mapped windows and spawned
-//! process health into structured fields plus a human-readable `running`
-//! narrative, an `unhealthy` findings list and concrete `next_steps`.
+//! per-workspace compositor liveness, outputs, mapped windows, private bus
+//! health (with the AT-SPI2 registered-app count), portal activity and
+//! spawned process health into structured fields plus a human-readable
+//! `running` narrative, an `unhealthy` findings list and concrete
+//! `next_steps`.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -15,6 +17,7 @@ use crate::{
     Reply,
     daemon::{
         DaemonContext,
+        a11y::{self, BusReport},
         protocol::ErrorResponse,
         registry::Workspace,
         router::{MethodDef, Scope},
@@ -28,6 +31,10 @@ pub const STATUS: MethodDef = MethodDef {
     scope: Scope::Daemon,
     run: |call| Box::pin(status(call.ctx, call.params)),
 };
+
+/// Bound on the per-workspace AT-SPI2 registry query: a wedged registry
+/// must not stall the diagnostic verb.
+const A11Y_QUERY_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Deserialize)]
 struct StatusParams {
@@ -173,6 +180,22 @@ async fn workspace_entry(
             }
         }
     }
+
+    // How many applications the AT-SPI2 registry knows about: zero with
+    // apps running usually means they were not started with the
+    // workspace's `AT_SPI_BUS_ADDRESS`. A failed query is reported but
+    // not a finding by itself — the registry's process health above
+    // already covers a dead registry.
+    match a11y::bus_report(ws.a11y_address(), A11Y_QUERY_TIMEOUT).await {
+        BusReport::Connected { registered_apps } => {
+            entry["bus"]["at_spi"]["registered_apps"] = json!(registered_apps);
+        }
+        BusReport::Unavailable { reason: message } | BusReport::Error { message } => {
+            entry["bus"]["at_spi"]["registered_apps"] = Value::Null;
+            entry["bus"]["at_spi"]["registered_apps_error"] = json!(message);
+        }
+    }
+    let bus = &entry["bus"];
 
     // Portal stub health: with the session bus up but no portal serving,
     // apps triggering file dialogs or URI launches hit ServiceUnknown.

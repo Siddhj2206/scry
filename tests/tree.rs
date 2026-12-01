@@ -937,6 +937,21 @@ fn get_tree_root_ref_drills_into_subtree() {
     assert_eq!(err.code, -32602, "expected INVALID_PARAMS, got {err:?}");
     assert!(err.message.contains("e99"));
 
+    // An unknown or evicted snapshot is SNAPSHOT_EVICTED with a
+    // re-snapshot hint — the same contract as click_node/node_action
+    // and tree_diff.
+    let err = rpc.call_err(
+        "get_tree",
+        json!({"workspace": "drill", "root_ref": "e2", "snapshot": 9999}),
+    );
+    assert_eq!(err.code, -32011, "expected SNAPSHOT_EVICTED, got {err:?}");
+    let data = err.data.expect("structured error data");
+    assert_eq!(data["snapshot"], 9999);
+    assert!(
+        data["hint"].as_str().unwrap().contains("get_tree"),
+        "{data}"
+    );
+
     // A ref requested before any snapshot exists fails the same way.
     let fresh = create_workspace(&mut rpc, "drill-fresh", json!({})).0;
     let _ = fresh;
@@ -944,7 +959,7 @@ fn get_tree_root_ref_drills_into_subtree() {
         "get_tree",
         json!({"workspace": "drill-fresh", "root_ref": "e1"}),
     );
-    assert_eq!(err.code, -32602, "expected INVALID_PARAMS, got {err:?}");
+    assert_eq!(err.code, -32011, "expected SNAPSHOT_EVICTED, got {err:?}");
 }
 
 /// A `root_ref` whose node changed since its snapshot — the peer went

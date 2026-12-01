@@ -26,7 +26,10 @@ use std::{
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
-use crate::daemon::{now_ms, process::signal_tree};
+use crate::daemon::{
+    now_ms,
+    process::{SCRUBBED_BUS_ENV, signal_tree},
+};
 
 /// Socket filename (inside the workspace runtime dir) for the session bus.
 const SESSION_SOCKET: &str = "session-bus";
@@ -68,8 +71,8 @@ enum Broker {
 /// A supervised bus child (a broker or `at-spi2-registryd`).
 #[derive(Debug)]
 struct BusChild {
-    /// What the process is for (`session`, `a11y`, `registry`).
-    role: &'static str,
+    /// What the process is for.
+    role: BusRole,
     /// The resolved binary that was exec'd.
     program: PathBuf,
     pid: u32,
@@ -178,12 +181,9 @@ impl BusManager {
             BusRole::A11y => (self.runtime_dir.join(A11Y_SOCKET), A11Y_LOG, &self.a11y),
             BusRole::Registry => unreachable!("registryd is not a bus"),
         };
-        let label = role.label();
         let result = match broker {
-            Broker::Daemon => self.spawn_daemon_broker(program, &socket_path, log_name, label),
-            Broker::BrokerLaunch => {
-                self.spawn_broker_launch(program, &socket_path, log_name, label)
-            }
+            Broker::Daemon => self.spawn_daemon_broker(program, &socket_path, log_name, role),
+            Broker::BrokerLaunch => self.spawn_broker_launch(program, &socket_path, log_name, role),
         };
         match result {
             Ok(()) => {
@@ -192,7 +192,10 @@ impl BusManager {
                 endpoint.address = Some(address);
             }
             Err(err) => {
-                warn!(workspace_bus = label, "private bus startup failed: {err}");
+                warn!(
+                    workspace_bus = role.label(),
+                    "private bus startup failed: {err}"
+                );
                 let mut endpoint = endpoint.lock().unwrap_or_else(|e| e.into_inner());
                 endpoint.error = Some(err);
             }
@@ -206,16 +209,16 @@ impl BusManager {
         program: &Path,
         socket_path: &Path,
         log_name: &str,
-        label: &'static str,
+        role: BusRole,
     ) -> Result<(), String> {
-        let config_path = self.write_bus_config(socket_path, label)?;
+        let config_path = self.write_bus_config(socket_path, role.label())?;
         let mut command = Command::new(program);
         command
             .arg("--nofork")
             .arg(format!("--config-file={}", config_path.display()))
             .env("XDG_RUNTIME_DIR", &self.runtime_dir);
-        self.scrub_inherited_bus_env(&mut command);
-        let pid = self.spawn_child(&mut command, label, log_name)?;
+        scrub_inherited_bus_env(&mut command);
+        let pid = self.spawn_child(&mut command, role, log_name)?;
         self.await_bus(socket_path, pid)
     }
 
@@ -229,9 +232,9 @@ impl BusManager {
         program: &Path,
         socket_path: &Path,
         log_name: &str,
-        label: &'static str,
+        role: BusRole,
     ) -> Result<(), String> {
-        let config_path = self.write_bus_config(socket_path, label)?;
+        let config_path = self.write_bus_config(socket_path, role.label())?;
         let _ = std::fs::remove_file(socket_path);
         let listener = UnixListener::bind(socket_path)
             .map_err(|e| format!("failed to bind {}: {e}", socket_path.display()))?;
@@ -276,7 +279,7 @@ impl BusManager {
                 });
             }
         }
-        let pid = self.spawn_child(&mut command, label, log_name)?;
+        let pid = self.spawn_child(&mut command, role, log_name)?;
         // Drop the parent's copy; the child's fd 3 keeps the bound socket.
         drop(listener);
         self.await_bus(socket_path, pid)
@@ -296,38 +299,19 @@ impl BusManager {
             return;
         };
         let mut command = Command::new(&program);
+        // registryd also opens the session bus (e.g. for
+        // `org.a11y.Status`); scrub inherited host bus vars, then point
+        // it at the private buses.
+        scrub_inherited_bus_env(&mut command);
         command
             .env("XDG_RUNTIME_DIR", &self.runtime_dir)
-            .env("AT_SPI_BUS_ADDRESS", &a11y_address)
-            // registryd also opens the session bus (e.g. for
-            // `org.a11y.Status`); point it at the private one when it
-            // exists and scrub inherited host bus vars either way.
-            .env_remove("DBUS_SESSION_BUS_ADDRESS")
-            .env_remove("DBUS_STARTER_ADDRESS")
-            .env_remove("DBUS_STARTER_BUS_TYPE")
-            .env_remove("DISPLAY");
+            .env("AT_SPI_BUS_ADDRESS", &a11y_address);
         if let Some(session) = self.live_address(BusRole::Session) {
             command.env("DBUS_SESSION_BUS_ADDRESS", session);
         }
-        match self.spawn_child(&mut command, BusRole::Registry.label(), REGISTRY_LOG) {
+        match self.spawn_child(&mut command, BusRole::Registry, REGISTRY_LOG) {
             Ok(pid) => info!(pid, "at-spi2-registryd launched"),
             Err(err) => warn!("at-spi2-registryd failed to spawn: {err}"),
-        }
-    }
-
-    /// Removes inherited host-bus variables from a bus child's env so a
-    /// daemon launched inside a real desktop session can't leak it into
-    /// workspace bus daemons.
-    fn scrub_inherited_bus_env(&self, command: &mut Command) {
-        for key in [
-            "DBUS_SESSION_BUS_ADDRESS",
-            "DBUS_SYSTEM_BUS_ADDRESS",
-            "DBUS_STARTER_ADDRESS",
-            "DBUS_STARTER_BUS_TYPE",
-            "AT_SPI_BUS_ADDRESS",
-            "DISPLAY",
-        ] {
-            command.env_remove(key);
         }
     }
 
@@ -357,7 +341,7 @@ impl BusManager {
     fn spawn_child(
         &self,
         command: &mut Command,
-        role: &'static str,
+        role: BusRole,
         log_name: &str,
     ) -> Result<u32, String> {
         command.stdin(Stdio::null()).stdout(Stdio::null());
@@ -378,7 +362,7 @@ impl BusManager {
         }
         let mut child = command
             .spawn()
-            .map_err(|e| format!("failed to spawn {role}: {e}"))?;
+            .map_err(|e| format!("failed to spawn {}: {e}", role.label()))?;
         let pid = child.id();
         self.children
             .lock()
@@ -395,7 +379,7 @@ impl BusManager {
         std::thread::Builder::new()
             .name(format!("scry-bus-monitor-{pid}"))
             .spawn(move || monitor_child(&mut child, pid, &children))
-            .map_err(|e| format!("monitor thread for {role} failed: {e}"))?;
+            .map_err(|e| format!("monitor thread for {} failed: {e}", role.label()))?;
         Ok(pid)
     }
 
@@ -465,7 +449,7 @@ impl BusManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .any(|c| c.role == role.label() && c.state == ChildState::Running);
+            .any(|c| c.role == role && c.state == ChildState::Running);
         let endpoint = endpoint.lock().unwrap_or_else(|e| e.into_inner());
         if alive && endpoint.socket_path.exists() {
             endpoint.address.clone()
@@ -575,6 +559,15 @@ fn log_tail(path: &Path) -> String {
         .join(" | ")
 }
 
+/// Removes inherited host-bus variables (plus `DISPLAY`) from a bus
+/// child's env so a daemon launched inside a real desktop session can't
+/// leak them into workspace bus daemons.
+fn scrub_inherited_bus_env(command: &mut Command) {
+    for key in SCRUBBED_BUS_ENV.iter().chain(&["DISPLAY"]) {
+        command.env_remove(key);
+    }
+}
+
 /// Which endpoint a [`BusChild`] (or spawn) belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BusRole {
@@ -649,8 +642,8 @@ fn discover_broker() -> Option<(PathBuf, Broker)> {
 /// The `state` an endpoint reports: `running` while its child is alive and
 /// its socket exists, `degraded` after the child died or the socket went
 /// missing, `stopped` when it was never successfully launched.
-fn endpoint_state(endpoint: &BusEndpoint, label: &str, children: &[BusChild]) -> &'static str {
-    let child = children.iter().find(|c| c.role == label);
+fn endpoint_state(endpoint: &BusEndpoint, role: BusRole, children: &[BusChild]) -> &'static str {
+    let child = children.iter().find(|c| c.role == role);
     match child {
         Some(c) if c.state == ChildState::Running && endpoint.socket_path.exists() => "running",
         Some(_) => "degraded",
@@ -661,10 +654,9 @@ fn endpoint_state(endpoint: &BusEndpoint, label: &str, children: &[BusChild]) ->
 /// One endpoint's JSON report.
 fn endpoint_json(endpoint: &Mutex<BusEndpoint>, role: BusRole, children: &[BusChild]) -> Value {
     let endpoint = endpoint.lock().unwrap_or_else(|e| e.into_inner());
-    let label = role.label();
-    let child = children.iter().find(|c| c.role == label);
+    let child = children.iter().find(|c| c.role == role);
     let mut json = json!({
-        "state": endpoint_state(&endpoint, label, children),
+        "state": endpoint_state(&endpoint, role, children),
         "socket_path": endpoint.socket_path,
     });
     if let Some(address) = &endpoint.address {
@@ -682,10 +674,10 @@ fn endpoint_json(endpoint: &Mutex<BusEndpoint>, role: BusRole, children: &[BusCh
     // For a dead endpoint with no recorded reason, the child's captured
     // stderr is the best diagnostic available.
     if json["state"] == "degraded" && json["error"].is_null() {
-        let log_name = match label {
-            "session" => Some(SESSION_LOG),
-            "a11y" => Some(A11Y_LOG),
-            _ => None,
+        let log_name = match role {
+            BusRole::Session => Some(SESSION_LOG),
+            BusRole::A11y => Some(A11Y_LOG),
+            BusRole::Registry => None,
         };
         if let Some(log_name) = log_name {
             let tail = log_tail(&endpoint.socket_path.with_file_name(log_name));
@@ -715,7 +707,7 @@ fn json_child_exit(json: &mut Value, child: &BusChild) {
 
 /// The registry daemon's JSON report (a child record, not a bus endpoint).
 fn registry_json(children: &[BusChild]) -> Value {
-    match children.iter().find(|c| c.role == "registry") {
+    match children.iter().find(|c| c.role == BusRole::Registry) {
         Some(child) => {
             let mut json = json!({
                 "state": if child.state == ChildState::Running {

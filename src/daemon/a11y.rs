@@ -269,8 +269,11 @@ pub struct TreeSnapshot {
     pub windows: Vec<FusedWindow>,
 }
 
-/// Everything an action verb needs to re-verify a ref's identity on the
-/// live peer before acting: `(bus_name, object_path, role, exact_name)`.
+/// Everything a ref-targeted verb needs to re-verify a ref's identity on
+/// the live peer before acting: `(bus_name, object_path, role,
+/// exact_name)`. Also the `root_ref` subtree scope of a `get_tree`
+/// capture, where re-walked nodes anchor on the window's *live* geometry
+/// rather than `bounds`.
 #[derive(Debug, Clone)]
 pub struct RefTarget {
     /// The window the node fused into.
@@ -398,27 +401,6 @@ impl Default for Limits {
     }
 }
 
-/// A resolved `root_ref` subtree scope: the staleness identity read from
-/// a retained snapshot, re-verified against the live peer at capture
-/// time before the subtree is walked.
-#[derive(Debug, Clone)]
-pub struct SubtreeRoot {
-    /// The window the ref fused into.
-    pub window_id: WindowId,
-    /// The owning peer's unique name on the workspace a11y bus.
-    pub bus_name: String,
-    /// The object's path within the owning peer.
-    pub object_path: String,
-    /// The node's role name at snapshot time.
-    pub role: String,
-    /// The node's exact name at snapshot time.
-    pub name: String,
-    /// The node's fused bounds at snapshot time — retained for the
-    /// error context; re-walked nodes anchor on the window's *live*
-    /// geometry instead.
-    pub anchor: Option<Rect>,
-}
-
 /// How a `get_tree` capture can fail outright (partial trees degrade into
 /// truncation markers instead of failing).
 #[derive(Debug)]
@@ -428,13 +410,7 @@ pub enum CaptureError {
     Deadline,
     /// The `root_ref` node is gone or its `(role, exact name)` identity
     /// changed since the snapshot it came from. Maps to `STALE_REF`.
-    StaleRoot {
-        /// What `verify_ref` reported: `"missing"`, `"role"` or `"name"`.
-        mismatch: &'static str,
-        /// The live `(role, name)` — `None` when the object stopped
-        /// answering entirely.
-        actual: Option<(String, String)>,
-    },
+    StaleRoot(StaleRef),
 }
 
 /// Response-level truncation bookkeeping: which bounds tripped, how many
@@ -574,7 +550,7 @@ pub async fn capture(
     a11y_address: Option<String>,
     windows: &[WindowInfo],
     limits: &Limits,
-    subtree: Option<&SubtreeRoot>,
+    subtree: Option<&RefTarget>,
 ) -> Result<Capture, CaptureError> {
     let work = capture_inner(a11y_address, windows, limits, subtree);
     match tokio::time::timeout(limits.deadline + DEADLINE_SLACK, work).await {
@@ -587,7 +563,7 @@ async fn capture_inner(
     a11y_address: Option<String>,
     windows: &[WindowInfo],
     limits: &Limits,
-    subtree: Option<&SubtreeRoot>,
+    subtree: Option<&RefTarget>,
 ) -> Result<Capture, CaptureError> {
     let mut budget = Budget::new(limits);
     let Some(address) = a11y_address else {
@@ -930,27 +906,10 @@ async fn accessible_at<'a>(
         .await
 }
 
-/// One `root_ref`-scoped capture: re-verify the subtree root's staleness
-/// identity live, then walk just that subtree under the same bounds.
-///
-/// Registry enumeration is skipped for correlation (the ref already pins
-/// `bus_name`/`path`); a best-effort registry listing still feeds the bus
-/// report's `registered_apps` count.
-async fn subtree_capture(
-    conn: &zbus::Connection,
-    dbus: &DBusProxy<'_>,
-    windows: &[WindowInfo],
-    subtree: &SubtreeRoot,
-    budget: &mut Budget,
-) -> Result<Capture, CaptureError> {
-    let stale = |actual: Option<(String, String)>| CaptureError::StaleRoot {
-        mismatch: "missing",
-        actual,
-    };
-
-    // Best-effort report: a dead registry does not block a subtree
-    // capture (the ref needs no discovery), but the report stays honest.
-    let bus = match accessible_at(conn, REGISTRY_NAME, REGISTRY_ROOT).await {
+/// Counts the applications registered with `org.a11y.atspi.Registry` on
+/// an open a11y-bus connection, as a [`BusReport`].
+async fn registry_report(conn: &zbus::Connection) -> BusReport {
+    match accessible_at(conn, REGISTRY_NAME, REGISTRY_ROOT).await {
         Ok(registry) => match registry.get_children().await {
             Ok(roots) => BusReport::Connected {
                 registered_apps: roots.iter().filter(|r| !r.is_null()).count(),
@@ -962,43 +921,79 @@ async fn subtree_capture(
         Err(err) => BusReport::Error {
             message: format!("failed to reach the AT-SPI2 registry: {err}"),
         },
+    }
+}
+
+/// The workspace a11y bus's registry health for `status`: connects to
+/// `a11y_address` and counts registered applications, bounded by
+/// `timeout` so a wedged registry can never stall the diagnostic verb.
+pub async fn bus_report(a11y_address: Option<String>, timeout: Duration) -> BusReport {
+    let Some(address) = a11y_address else {
+        return BusReport::Unavailable {
+            reason: "the workspace AT-SPI2 bus is not running".to_string(),
+        };
     };
+    let work = async {
+        let conn = zbus::connection::Builder::address(address.as_str())
+            .map_err(|err| format!("invalid a11y bus address: {err}"))?
+            .build()
+            .await
+            .map_err(|err| format!("failed to connect to a11y bus: {err}"))?;
+        Ok::<_, String>(registry_report(&conn).await)
+    };
+    match tokio::time::timeout(timeout, work).await {
+        Ok(Ok(report)) => report,
+        Ok(Err(message)) => BusReport::Error { message },
+        Err(_) => BusReport::Error {
+            message: format!(
+                "the AT-SPI2 registry did not answer within {}ms",
+                timeout.as_millis()
+            ),
+        },
+    }
+}
+
+/// One `root_ref`-scoped capture: re-verify the subtree root's staleness
+/// identity live, then walk just that subtree under the same bounds.
+///
+/// Registry enumeration is skipped for correlation (the ref already pins
+/// `bus_name`/`path`); a best-effort registry listing still feeds the bus
+/// report's `registered_apps` count.
+async fn subtree_capture(
+    conn: &zbus::Connection,
+    dbus: &DBusProxy<'_>,
+    windows: &[WindowInfo],
+    subtree: &RefTarget,
+    budget: &mut Budget,
+) -> Result<Capture, CaptureError> {
+    let stale = |detail: &str| CaptureError::StaleRoot(StaleRef::missing(detail.to_string()));
+
+    // Best-effort report: a dead registry does not block a subtree
+    // capture (the ref needs no discovery), but the report stays honest.
+    let bus = registry_report(conn).await;
 
     let Some(window) = windows.iter().find(|w| w.id == subtree.window_id) else {
-        return Err(stale(None));
+        return Err(stale("the window the ref was captured in no longer exists"));
     };
 
     // Re-check the ref's `(role, exact name)` identity on the live peer
     // — the same `verify_ref` check `click_node`/`node_action` run before
     // acting; stale refs fail before any walking.
-    verify_ref(
-        conn,
-        &RefTarget {
-            window_id: subtree.window_id,
-            bus_name: subtree.bus_name.clone(),
-            object_path: subtree.object_path.clone(),
-            role: subtree.role.clone(),
-            name: subtree.name.clone(),
-            bounds: subtree.anchor,
-        },
-    )
-    .await
-    .map_err(|err| CaptureError::StaleRoot {
-        mismatch: err.mismatch,
-        actual: err.actual_role.zip(err.actual_name),
-    })?;
+    verify_ref(conn, subtree)
+        .await
+        .map_err(CaptureError::StaleRoot)?;
 
     // Resolve the ref's `(bus_name, object_path)` to an ObjectRef for the
     // walk itself.
-    let unique =
-        zbus::names::UniqueName::try_from(subtree.bus_name.clone()).map_err(|_| stale(None))?;
+    let unique = zbus::names::UniqueName::try_from(subtree.bus_name.clone())
+        .map_err(|_| stale("invalid bus name"))?;
     let path = zbus::zvariant::ObjectPath::try_from(subtree.object_path.clone())
-        .map_err(|_| stale(None))?;
+        .map_err(|_| stale("invalid object path"))?;
     let obj = ObjectRef::new_owned(unique.clone(), path);
 
     // Anchor on the window's *current* compositor geometry: extents are
     // window-relative, so every re-walked node lands at its true
-    // absolute position — identical to the snapshot's `anchor` while the
+    // absolute position — identical to the snapshot's `bounds` while the
     // window is unmoved, and correctly tracking it when it has moved
     // since the snapshot.
     let delta = (window.geometry.x, window.geometry.y);
@@ -1391,13 +1386,26 @@ pub struct LiveNode {
     pub has_action: bool,
 }
 
+/// What made a ref stale. Serializes to the wire strings `"missing"`,
+/// `"role"` and `"name"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mismatch {
+    /// The node vanished or stopped answering.
+    Missing,
+    /// The node's role changed.
+    Role,
+    /// The node's exact name changed.
+    Name,
+}
+
 /// A ref whose live identity no longer matches its snapshot — the
-/// `STALE_REF` payload for `click_node`/`node_action`.
+/// `STALE_REF` payload for `click_node`/`node_action`/`get_tree
+/// root_ref`.
 #[derive(Debug)]
 pub struct StaleRef {
-    /// `"missing"` (the node vanished or stopped answering) or the
-    /// identity field that changed (`"role"` / `"name"`).
-    pub mismatch: &'static str,
+    /// Whether the node is gone or which identity field changed.
+    pub mismatch: Mismatch,
     /// The node's live role, when it could still be read.
     pub actual_role: Option<String>,
     /// The node's live name, when it could still be read.
@@ -1406,18 +1414,25 @@ pub struct StaleRef {
     pub detail: Option<String>,
 }
 
+impl StaleRef {
+    /// A vanished node: `detail` says why it no longer answers.
+    pub fn missing(detail: String) -> Self {
+        Self {
+            mismatch: Mismatch::Missing,
+            actual_role: None,
+            actual_name: None,
+            detail: Some(detail),
+        }
+    }
+}
+
 /// Re-queries `target`'s live `(role, name)` at
 /// `(bus_name, object_path)` on `conn`: `Ok` means the ref is fresh and
 /// [`LiveNode`] carries current data for the action to use; `Err` is a
 /// stale ref — the node vanished or its identity drifted, and the
 /// caller must re-snapshot.
 pub async fn verify_ref(conn: &zbus::Connection, target: &RefTarget) -> Result<LiveNode, StaleRef> {
-    let missing = |detail: String| StaleRef {
-        mismatch: "missing",
-        actual_role: None,
-        actual_name: None,
-        detail: Some(detail),
-    };
+    let missing = StaleRef::missing;
     let proxy = accessible_at(conn, &target.bus_name, &target.object_path)
         .await
         .map_err(|err| missing(format!("cannot reach the object: {err}")))?;
@@ -1433,7 +1448,7 @@ pub async fn verify_ref(conn: &zbus::Connection, target: &RefTarget) -> Result<L
         .map_err(|err| missing(format!("GetName failed: {err}")))?;
     if role != target.role {
         return Err(StaleRef {
-            mismatch: "role",
+            mismatch: Mismatch::Role,
             actual_role: Some(role),
             actual_name: Some(name),
             detail: None,
@@ -1441,7 +1456,7 @@ pub async fn verify_ref(conn: &zbus::Connection, target: &RefTarget) -> Result<L
     }
     if name != target.name {
         return Err(StaleRef {
-            mismatch: "name",
+            mismatch: Mismatch::Name,
             actual_role: Some(role),
             actual_name: Some(name),
             detail: None,

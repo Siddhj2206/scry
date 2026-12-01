@@ -522,6 +522,13 @@ struct TreeArgs {
     /// (e.g. "e12") — drills into a subtree.
     #[arg(long, value_name = "REF")]
     root_ref: Option<String>,
+    #[command(flatten)]
+    limits: TreeLimitArgs,
+}
+
+/// The capture bounds `tree`, `tree-find` and `tree-diff` share.
+#[derive(Args)]
+struct TreeLimitArgs {
     /// Maximum descent depth (default 64); cut branches get an inline
     /// `- ... depth limit reached` note.
     #[arg(long, value_name = "N")]
@@ -534,6 +541,21 @@ struct TreeArgs {
     /// into `- ... deadline exceeded` notes.
     #[arg(long, value_name = "MS")]
     deadline_ms: Option<u64>,
+}
+
+impl TreeLimitArgs {
+    /// Adds the set bounds to a verb's params.
+    fn apply(&self, params: &mut Value) {
+        if let Some(depth) = self.max_depth {
+            params["max_depth"] = json!(depth);
+        }
+        if let Some(nodes) = self.max_nodes {
+            params["max_nodes"] = json!(nodes);
+        }
+        if let Some(ms) = self.deadline_ms {
+            params["deadline_ms"] = json!(ms);
+        }
+    }
 }
 
 #[derive(Args)]
@@ -562,15 +584,8 @@ struct TreeFindArgs {
     /// Canonical context lines before/after each match (default 2).
     #[arg(long, value_name = "N")]
     context: Option<u64>,
-    /// Maximum descent depth (default 64).
-    #[arg(long, value_name = "N")]
-    max_depth: Option<u64>,
-    /// Maximum nodes emitted (default 10000).
-    #[arg(long, value_name = "N")]
-    max_nodes: Option<u64>,
-    /// Bound the a11y capture in milliseconds.
-    #[arg(long, value_name = "MS")]
-    deadline_ms: Option<u64>,
+    #[command(flatten)]
+    limits: TreeLimitArgs,
 }
 
 #[derive(Args)]
@@ -582,15 +597,8 @@ struct TreeDiffArgs {
     /// snapshot).
     #[arg(long, value_name = "ID")]
     from: Option<u64>,
-    /// Maximum descent depth (default 64).
-    #[arg(long, value_name = "N")]
-    max_depth: Option<u64>,
-    /// Maximum nodes emitted (default 10000).
-    #[arg(long, value_name = "N")]
-    max_nodes: Option<u64>,
-    /// Bound the a11y capture in milliseconds.
-    #[arg(long, value_name = "MS")]
-    deadline_ms: Option<u64>,
+    #[command(flatten)]
+    limits: TreeLimitArgs,
 }
 
 #[derive(Args)]
@@ -1094,15 +1102,7 @@ fn build_request(command: &Commands) -> Result<(Verb, Value, Outcome), String> {
             if let Some(root_ref) = &args.root_ref {
                 params["root_ref"] = json!(root_ref);
             }
-            if let Some(depth) = args.max_depth {
-                params["max_depth"] = json!(depth);
-            }
-            if let Some(nodes) = args.max_nodes {
-                params["max_nodes"] = json!(nodes);
-            }
-            if let Some(ms) = args.deadline_ms {
-                params["deadline_ms"] = json!(ms);
-            }
+            args.limits.apply(&mut params);
             (Verb::GetTree, params, Outcome::Default)
         }
         C::TreeFind(args) => {
@@ -1128,15 +1128,7 @@ fn build_request(command: &Commands) -> Result<(Verb, Value, Outcome), String> {
             if let Some(context) = args.context {
                 params["context"] = json!(context);
             }
-            if let Some(depth) = args.max_depth {
-                params["max_depth"] = json!(depth);
-            }
-            if let Some(nodes) = args.max_nodes {
-                params["max_nodes"] = json!(nodes);
-            }
-            if let Some(ms) = args.deadline_ms {
-                params["deadline_ms"] = json!(ms);
-            }
+            args.limits.apply(&mut params);
             (Verb::TreeFind, params, Outcome::Default)
         }
         C::TreeDiff(args) => {
@@ -1144,15 +1136,7 @@ fn build_request(command: &Commands) -> Result<(Verb, Value, Outcome), String> {
             if let Some(from) = args.from {
                 params["from_snapshot"] = json!(from);
             }
-            if let Some(depth) = args.max_depth {
-                params["max_depth"] = json!(depth);
-            }
-            if let Some(nodes) = args.max_nodes {
-                params["max_nodes"] = json!(nodes);
-            }
-            if let Some(ms) = args.deadline_ms {
-                params["deadline_ms"] = json!(ms);
-            }
+            args.limits.apply(&mut params);
             (Verb::TreeDiff, params, Outcome::Default)
         }
         C::ClickNode(args) => {
