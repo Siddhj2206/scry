@@ -12,7 +12,11 @@
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use rmcp::model::{CallToolResult, ContentBlock};
-use scry::daemon::protocol::code;
+use scry::daemon::{
+    catalog::Surface,
+    protocol::code,
+    router::{METHODS, Scope},
+};
 use serde_json::{Value, json};
 
 use crate::cli::{
@@ -21,14 +25,14 @@ use crate::cli::{
 };
 
 /// Shapes one tool call's outcome.
-pub fn shape(tool: &str, outcome: Result<Value, Failure>) -> CallToolResult {
+pub fn shape(tool: &str, args: &Value, outcome: Result<Value, Failure>) -> CallToolResult {
     match outcome {
-        Ok(payload) => success(tool, payload),
+        Ok(payload) => success(tool, args, payload),
         Err(failure) => error(failure),
     }
 }
 
-fn success(tool: &str, payload: Value) -> CallToolResult {
+fn success(tool: &str, args: &Value, payload: Value) -> CallToolResult {
     let verb = Verb::from_name(tool);
     if verb == Some(Verb::Execute) {
         return execute(payload);
@@ -41,7 +45,7 @@ fn success(tool: &str, payload: Value) -> CallToolResult {
             Err(failure) => error(failure),
         };
     }
-    let text = format::render_tool(tool, &payload);
+    let text = format::render_tool(tool, args, &payload);
     let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
     result.structured_content = Some(payload);
     result
@@ -60,33 +64,33 @@ fn execute(payload: Value) -> CallToolResult {
         .map(Vec::as_slice)
         .unwrap_or_default();
     for step in steps {
-        let head = format::step_head(step);
-        if let Some(failure) = format::step_error(step) {
-            let mut line = format!("{head} failed: {failure}");
-            if let Some(hint) = step["error"]["name"].as_str().and_then(hint) {
-                line.push_str("\nHint: ");
-                line.push_str(hint);
-            }
-            lines.push(line);
-            continue;
-        }
         let tool = step["tool"].as_str().unwrap_or_default();
-        let result = &step["result"];
-        match Verb::from_name(tool) {
-            Some(verb @ (Verb::CaptureWindow | Verb::CaptureWorkspace)) => {
-                match capture(verb, result) {
-                    Ok((summary, image)) => {
-                        // The summary joins the text; the image follows it.
-                        lines.push(format!("{head}: {summary}"));
-                        content.push(ContentBlock::text(lines.join("\n")));
-                        lines.clear();
-                        content.push(image);
-                        has_image = true;
-                    }
-                    Err(failure) => lines.push(format!("{head}: {}", describe(&failure))),
-                }
+        let capture = match Verb::from_name(tool) {
+            Some(verb @ (Verb::CaptureWindow | Verb::CaptureWorkspace)) if step["ok"] == true => {
+                Some(capture(verb, &step["result"]))
             }
-            _ => lines.push(format!("{head}: {}", format::render_tool(tool, result))),
+            _ => None,
+        };
+        match capture {
+            Some(Ok((summary, image))) => {
+                // The summary joins the text; the image follows it.
+                lines.push(format!("{}: {summary}", format::step_head(step)));
+                content.push(ContentBlock::text(lines.join("\n")));
+                lines.clear();
+                content.push(image);
+                has_image = true;
+            }
+            Some(Err(failure)) => {
+                lines.push(format!("{}: {}", format::step_head(step), failure));
+            }
+            None => {
+                let mut line = format::render_step(step);
+                if let Some(hint) = step["error"]["code"].as_i64().and_then(hint) {
+                    line.push_str("\nHint: ");
+                    line.push_str(&hint);
+                }
+                lines.push(line);
+            }
         }
     }
     if !lines.is_empty() {
@@ -103,14 +107,6 @@ fn execute(payload: Value) -> CallToolResult {
     result
 }
 
-fn describe(failure: &Failure) -> String {
-    match failure {
-        Failure::Rpc(err) => err.message.clone(),
-        Failure::Transport(err) => err.to_string(),
-        Failure::Protocol(msg) => msg.clone(),
-    }
-}
-
 /// A capture as a one-line summary plus image content.
 fn capture(verb: Verb, payload: &Value) -> Result<(String, ContentBlock), Failure> {
     let format = payload["format"].as_str().unwrap_or("png");
@@ -124,29 +120,26 @@ fn capture(verb: Verb, payload: &Value) -> Result<(String, ContentBlock), Failur
             )));
         }
     };
-    let subject = match verb {
-        Verb::CaptureWindow => format!("window {}", payload["window_id"]),
-        _ => format!("output {:?}", payload["output"].as_str().unwrap_or("?")),
-    };
-    let seq = payload["seq"]
-        .as_u64()
-        .map(|seq| format!(" (seq {seq})"))
-        .unwrap_or_default();
-    let summary = format!(
-        "captured {subject}: {}x{} {format}, {} bytes{seq}",
-        payload["width"],
-        payload["height"],
-        bytes.len(),
-    );
+    let summary = format::capture_summary(verb, payload, bytes.len(), "");
     Ok((
         summary,
         ContentBlock::image(data, format!("image/{format}")),
     ))
 }
 
+/// The error name for a daemon that could not be reached.
+const DAEMON_UNREACHABLE: &str = "DAEMON_UNREACHABLE";
+/// The error name for a daemon reply the proxy could not understand.
+const DAEMON_PROTOCOL: &str = "DAEMON_PROTOCOL";
+
+/// The recovery hint for an unreachable daemon.
+const UNREACHABLE_HINT: &str = "the scry daemon is not running at that socket; start it with \
+     `scry daemon`, or point `scry mcp` at it with --socket / SCRY_SOCKET (auto-start is off \
+     with --no-autostart), then call status.";
+
 /// An `isError` result whose text starts with the error's code name.
 fn error(failure: Failure) -> CallToolResult {
-    let (name, message, detail) = match failure {
+    let (name, message, mut detail, hint) = match failure {
         Failure::Rpc(err) => {
             let name = code::name(err.code).unwrap_or("ERROR");
             let detail = json!({
@@ -155,23 +148,27 @@ fn error(failure: Failure) -> CallToolResult {
                 "message": err.message,
                 "data": err.data,
             });
-            (name, err.message, detail)
+            (name, err.message, detail, hint(err.code))
         }
         Failure::Transport(err) => {
             let message = err.to_string();
-            let detail = json!({"name": "DAEMON_UNREACHABLE", "message": message});
-            ("DAEMON_UNREACHABLE", message, detail)
+            let detail = json!({"name": DAEMON_UNREACHABLE, "message": message});
+            (
+                DAEMON_UNREACHABLE,
+                message,
+                detail,
+                Some(UNREACHABLE_HINT.to_string()),
+            )
         }
         Failure::Protocol(message) => {
-            let detail = json!({"name": "DAEMON_PROTOCOL", "message": message});
-            ("DAEMON_PROTOCOL", message, detail)
+            let detail = json!({"name": DAEMON_PROTOCOL, "message": message});
+            (DAEMON_PROTOCOL, message, detail, None)
         }
     };
     let mut text = format!("{name}: {message}");
-    let mut detail = detail;
-    if let Some(hint) = hint(name) {
+    if let Some(hint) = hint {
         text.push_str("\nHint: ");
-        text.push_str(hint);
+        text.push_str(&hint);
         detail["hint"] = json!(hint);
     }
     let mut result = CallToolResult::error(vec![ContentBlock::text(text)]);
@@ -179,36 +176,46 @@ fn error(failure: Failure) -> CallToolResult {
     result
 }
 
-/// The one-line recovery hint for an error's code name, if there is a
+/// The one-line recovery hint for a daemon error code, if there is a
 /// specific next step.
-fn hint(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "STALE_REF" => {
-            "the UI changed since that ref was issued; re-run get_tree or tree_find and use a fresh ref."
+fn hint(error: i64) -> Option<String> {
+    Some(match error {
+        code::STALE_REF => {
+            "the UI changed since that ref was issued; re-run get_tree or tree_find \
+             and use a fresh ref."
+                .to_string()
         }
-        "SNAPSHOT_EVICTED" => {
+        code::SNAPSHOT_EVICTED => {
             "that snapshot is gone; take a fresh snapshot with get_tree and use its refs."
+                .to_string()
         }
-        "READ_ONLY" => {
-            "this workspace is read-only: inspection still works (get_tree, tree_find, tree_diff, \
-             list_windows, wait_for_*, capture_window, capture_workspace, portal_history); \
-             create a workspace without readOnly to act."
-        }
-        "UNKNOWN_WORKSPACE" => {
-            "call workspace_list to see existing workspaces, or workspace_create to make one \
-             (on the compact surface: workspaces with action \"list\" or \"create\")."
-        }
-        "TIMEOUT" => {
-            "the condition was not met in time; call status to see workspace state, then retry with a \
-             longer timeout_ms or a different condition."
-        }
-        "DAEMON_UNREACHABLE" => {
-            "the scry daemon is not running at that socket; start it with `scry daemon`, or point \
-             `scry mcp` at it with --socket / SCRY_SOCKET (auto-start is off with --no-autostart), \
-             then call status."
-        }
+        code::READ_ONLY => format!(
+            "this workspace is read-only: inspection still works ({}); create a workspace \
+             without readOnly to act.",
+            read_only_tools().join(", ")
+        ),
+        code::UNKNOWN_WORKSPACE => "call workspace_list to see existing workspaces, or \
+             workspace_create to make one (on the compact surface: workspaces with action \
+             \"list\" or \"create\")."
+            .to_string(),
+        code::TIMEOUT => "the condition was not met in time; call status to see workspace state, \
+             then retry with a longer timeout_ms or a different condition."
+            .to_string(),
         _ => return None,
     })
+}
+
+/// The typed tools a `readOnly` workspace still allows: its non-mutating
+/// workspace-scoped verbs.
+fn read_only_tools() -> Vec<&'static str> {
+    METHODS
+        .iter()
+        .filter(|def| {
+            matches!(def.scope, Scope::Workspace { mutating: false })
+                && Surface::Typed.includes(def)
+        })
+        .map(|def| def.name)
+        .collect()
 }
 
 #[cfg(test)]
@@ -278,7 +285,7 @@ mod tests {
             ),
         ];
         for (outcome, name, mentions) in cases {
-            let result = shape("click_node", outcome);
+            let result = shape("click_node", &json!({}), outcome);
             assert_eq!(result.is_error, Some(true), "{name}");
             let text = text_of(&result);
             assert!(text.starts_with(&format!("{name}: ")), "{text}");
@@ -293,7 +300,11 @@ mod tests {
     /// line, and the daemon's `data` survives in `structuredContent`.
     #[test]
     fn other_errors_keep_name_message_and_data() {
-        let result = shape("click", rpc(code::UNKNOWN_WINDOW, "no window 9"));
+        let result = shape(
+            "click",
+            &json!({}),
+            rpc(code::UNKNOWN_WINDOW, "no window 9"),
+        );
         assert_eq!(text_of(&result), "UNKNOWN_WINDOW: no window 9");
         let detail = result.structured_content.unwrap();
         assert_eq!(detail["data"], json!({"workspace": "w"}));

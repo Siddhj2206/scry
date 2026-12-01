@@ -854,8 +854,8 @@ fn run_verb(cli: &Cli) -> i32 {
         Ok(rpc) => rpc,
         Err(code) => return code,
     };
-    match rpc.call(verb.name(), params) {
-        Ok(result) => report(&outcome, verb, &result, cli.json),
+    match rpc.call(verb.name(), params.clone()) {
+        Ok(result) => report(&outcome, verb, &params, &result, cli.json),
         Err(client::Failure::Rpc(err)) => {
             if cli.json {
                 eprintln!(
@@ -1417,7 +1417,7 @@ fn button_param(arg: &str) -> Value {
 // -- result rendering -----------------------------------------------------------------
 
 /// Prints a successful result per the outcome mode; returns the exit code.
-fn report(outcome: &Outcome, verb: Verb, result: &Value, json_mode: bool) -> i32 {
+fn report(outcome: &Outcome, verb: Verb, params: &Value, result: &Value, json_mode: bool) -> i32 {
     // File output applies in both modes before anything is printed.
     if let Outcome::Capture { out: Some(path) } = outcome {
         let bytes = result["data"]
@@ -1459,7 +1459,7 @@ fn report(outcome: &Outcome, verb: Verb, result: &Value, json_mode: bool) -> i32
             EXIT_OK
         }
         _ => {
-            println!("{}", format::render(verb, result, outcome));
+            println!("{}", format::render(verb, params, result, outcome));
             code
         }
     }

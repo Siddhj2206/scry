@@ -140,18 +140,10 @@ impl Proxy {
         match self.catalog(client).await {
             Ok(catalog) => catalog.instructions.clone(),
             Err(err) => {
-                eprintln!("scry mcp: cannot load the tool catalog: {}", describe(&err));
+                eprintln!("scry mcp: cannot load the tool catalog: {}", err);
                 None
             }
         }
-    }
-}
-
-fn describe(failure: &Failure) -> String {
-    match failure {
-        Failure::Rpc(err) => format!("{} (code {})", err.message, err.code),
-        Failure::Transport(err) => err.to_string(),
-        Failure::Protocol(msg) => msg.clone(),
     }
 }
 
@@ -203,7 +195,7 @@ impl ServerHandler for Proxy {
         let catalog = self
             .catalog(client_name(&context).as_deref())
             .await
-            .map_err(|err| McpError::internal_error(describe(&err), None))?;
+            .map_err(|err| McpError::internal_error(err.to_string(), None))?;
         Ok(ListToolsResult::with_all_items(catalog.tools.clone()))
     }
 
@@ -223,6 +215,7 @@ impl ServerHandler for Proxy {
             ));
         }
         let params = Value::Object(request.arguments.unwrap_or_default());
+        let args = params.clone();
         // Cancellation (`notifications/cancelled`, or rmcp's stdin-EOF drain
         // running out) drops the daemon call, closing its connection; the
         // daemon then cancels the work. rmcp drops the reply to a cancelled
@@ -236,7 +229,7 @@ impl ServerHandler for Proxy {
             .unwrap_or_default();
         tokio::select! {
             outcome = self.daemon.call(&request.name, params) => {
-                Ok(result::shape(&request.name, outcome).into())
+                Ok(result::shape(&request.name, &args, outcome).into())
             }
             () = context.ct.cancelled() => {
                 Ok(CallToolResult::error(vec![ContentBlock::text("cancelled")]).into())
