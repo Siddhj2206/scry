@@ -9,28 +9,14 @@
 
 mod common;
 
-use std::{
-    io::{BufRead, BufReader},
-    path::Path,
-    process::{Child, Command, ExitStatus, Stdio},
-    sync::mpsc::{Receiver, channel},
-    thread,
-    time::{Duration, Instant},
-};
+use std::path::Path;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use common::{
     a11y,
-    daemon::{RPC_TIMEOUT, RpcClient, spawn_daemon},
-};
-use rmcp::{
-    RoleClient, ServiceExt,
-    model::{
-        CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, Implementation,
-    },
-    service::RunningService,
-    transport::{
-        StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
+    daemon::{RpcClient, spawn_daemon, until_active_waits},
+    mcp::{
+        HttpServer, Launch, Mcp, Transport, find_role, launch, serve, serve_with, structured, text,
     },
 };
 use serde_json::{Value, json};
@@ -39,219 +25,6 @@ use serde_json::{Value, json};
 const BTN_LEFT: u32 = 0x110;
 /// The fill color `TestClient::map_toplevel` paints (0xAARRGGBB).
 const TOPLEVEL_RGBA: [u8; 4] = [0x33, 0x66, 0x99, 0xff];
-/// How long `scry mcp --http` may take to start listening or to refuse.
-const START_BOUND: Duration = Duration::from_secs(15);
-
-/// A running `scry mcp --http` process and the endpoint it announced.
-struct HttpServer {
-    child: Child,
-    /// `http://<addr>/mcp`, as printed on stderr.
-    url: String,
-}
-
-/// What became of a `scry mcp --http` launch.
-enum Launch {
-    Listening(HttpServer),
-    Exited(ExitStatus, String),
-}
-
-/// Spawns `scry --socket <socket> mcp --http <addr> [args]` and waits for
-/// it to announce its endpoint (or exit).
-fn launch(socket: &Path, addr: &str, args: &[&str], env: &[(&str, &str)]) -> Launch {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_scry"));
-    cmd.arg("--socket")
-        .arg(socket)
-        .args(["mcp", "--http", addr])
-        .args(args)
-        .env_remove("SCRY_MCP_TOKEN")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    for (key, value) in env {
-        cmd.env(key, value);
-    }
-    let mut child = cmd.spawn().expect("failed to spawn scry mcp --http");
-    let lines = stderr_lines(&mut child);
-    let deadline = Instant::now() + START_BOUND;
-    let mut seen = String::new();
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        match lines.recv_timeout(left) {
-            Ok(line) => {
-                if let Some(at) = line.find("http://") {
-                    let url = line[at..].trim().to_string();
-                    return Launch::Listening(HttpServer { child, url });
-                }
-                seen.push_str(&line);
-                seen.push('\n');
-            }
-            Err(_) => {
-                let status = child.wait_timeout_or_kill();
-                return Launch::Exited(status, seen);
-            }
-        }
-    }
-}
-
-/// Forwards the child's stderr lines to a channel (and to our stderr).
-fn stderr_lines(child: &mut Child) -> Receiver<String> {
-    let stderr = child.stderr.take().unwrap();
-    let (tx, rx) = channel();
-    thread::spawn(move || {
-        for line in BufReader::new(stderr).lines() {
-            let Ok(line) = line else { break };
-            eprintln!("[scry mcp] {line}");
-            let _ = tx.send(line);
-        }
-    });
-    rx
-}
-
-trait WaitOrKill {
-    fn wait_timeout_or_kill(&mut self) -> ExitStatus;
-}
-
-impl WaitOrKill for Child {
-    fn wait_timeout_or_kill(&mut self) -> ExitStatus {
-        let deadline = Instant::now() + START_BOUND;
-        while Instant::now() < deadline {
-            if let Some(status) = self.try_wait().unwrap() {
-                return status;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        let _ = self.kill();
-        self.wait().unwrap()
-    }
-}
-
-/// A loopback `scry mcp --http` on a free port.
-fn serve(socket: &Path) -> HttpServer {
-    serve_with(socket, "127.0.0.1:0", &[], &[])
-}
-
-fn serve_with(socket: &Path, addr: &str, args: &[&str], env: &[(&str, &str)]) -> HttpServer {
-    match launch(socket, addr, args, env) {
-        Launch::Listening(server) => server,
-        Launch::Exited(status, stderr) => panic!("scry mcp --http exited ({status}): {stderr}"),
-    }
-}
-
-impl Drop for HttpServer {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// A synchronous wrapper around an rmcp client talking to `scry mcp --http`.
-struct Mcp {
-    rt: tokio::runtime::Runtime,
-    client: Option<RunningService<RoleClient, ClientConfig>>,
-}
-
-impl Mcp {
-    fn connect(url: &str, token: Option<&str>) -> Self {
-        Self::try_connect(url, token).expect("initialize failed")
-    }
-
-    fn try_connect(url: &str, token: Option<&str>) -> Result<Self, String> {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        let client = rt.block_on(async {
-            let mut config = StreamableHttpClientTransportConfig::with_uri(url.to_string());
-            if let Some(token) = token {
-                config = config.auth_header(token.to_string());
-            }
-            let transport = StreamableHttpClientTransport::from_config(config);
-            let config = ClientConfig::new(
-                ClientCapabilities::default(),
-                Implementation::new("scry-http-test-client", "0"),
-            );
-            tokio::time::timeout(Duration::from_secs(30), config.serve(transport))
-                .await
-                .expect("initialize timed out")
-                .map_err(|err| err.to_string())
-        })?;
-        Ok(Self {
-            rt,
-            client: Some(client),
-        })
-    }
-
-    fn client(&self) -> &RunningService<RoleClient, ClientConfig> {
-        self.client.as_ref().unwrap()
-    }
-
-    /// Calls a tool, asserting it succeeded at both protocol and tool level.
-    fn call(&self, name: &str, args: Value) -> CallToolResult {
-        let params = CallToolRequestParams::new(name.to_string())
-            .with_arguments(args.as_object().expect("object args").clone());
-        let result = self
-            .rt
-            .block_on(async {
-                tokio::time::timeout(Duration::from_secs(30), self.client().call_tool(params))
-                    .await
-                    .expect("tools/call timed out")
-            })
-            .expect("protocol error");
-        assert_ne!(
-            result.is_error,
-            Some(true),
-            "{name} failed: {:?}",
-            text(&result)
-        );
-        result
-    }
-}
-
-impl Drop for Mcp {
-    fn drop(&mut self) {
-        if let Some(client) = self.client.take() {
-            let _ = self.rt.block_on(client.cancel());
-        }
-    }
-}
-
-/// The concatenated text content of a result.
-fn text(result: &CallToolResult) -> String {
-    result
-        .content
-        .iter()
-        .filter_map(|c| c.as_text().map(|t| t.text.clone()))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn structured(result: &CallToolResult) -> &Value {
-    result
-        .structured_content
-        .as_ref()
-        .expect("structuredContent present")
-}
-
-/// The first node with `role` in a `get_tree` payload.
-fn find_role<'a>(tree: &'a Value, role: &str) -> &'a Value {
-    fn walk<'b>(node: &'b Value, role: &str) -> Option<&'b Value> {
-        if node["role"] == role {
-            return Some(node);
-        }
-        node["children"]
-            .as_array()?
-            .iter()
-            .find_map(|child| walk(child, role))
-    }
-    tree["windows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|w| w.get("root"))
-        .find_map(|root| walk(root, role))
-        .unwrap_or_else(|| panic!("no {role} in {tree}"))
-}
 
 // -- acceptance flow ---------------------------------------------------------------
 
@@ -267,7 +40,10 @@ fn acceptance_flow_over_http() {
         "{}",
         server.url
     );
-    let mcp = Mcp::connect(&server.url, None);
+    let mcp = Mcp::connect(Transport::Http {
+        url: &server.url,
+        token: None,
+    });
 
     let created = mcp.call("workspace_create", json!({"workspace": "http"}));
     let ws = &structured(&created)["workspace"];
@@ -462,8 +238,17 @@ fn bearer_token_is_required_when_configured() {
             200
         );
 
-        assert!(Mcp::try_connect(&url, None).is_err());
-        let mcp = Mcp::connect(&url, Some("s3cret-token"));
+        assert!(
+            Mcp::try_connect(Transport::Http {
+                url: &url,
+                token: None
+            })
+            .is_err()
+        );
+        let mcp = Mcp::connect(Transport::Http {
+            url: &url,
+            token: Some("s3cret-token"),
+        });
         let status = mcp.call("status", json!({}));
         assert!(structured(&status)["daemon"].is_object());
     }
@@ -479,6 +264,19 @@ fn loopback_bind_with_token_enforces_it() {
     assert_eq!(
         raw.initialize_status(&[("Authorization", "Bearer t0k")]),
         200
+    );
+    // The auth scheme is case-insensitive (RFC 7235); the token is not.
+    assert_eq!(
+        raw.initialize_status(&[("Authorization", "bearer t0k")]),
+        200
+    );
+    assert_eq!(
+        raw.initialize_status(&[("Authorization", "BEARER t0k")]),
+        200
+    );
+    assert_eq!(
+        raw.initialize_status(&[("Authorization", "Bearer T0K")]),
+        401
     );
 }
 
@@ -529,29 +327,6 @@ impl<'a> Session<'a> {
             "jsonrpc": "2.0", "id": id, "method": "tools/call",
             "params": {"name": name, "arguments": arguments},
         }))
-    }
-}
-
-/// The workspace's in-flight wait count as the daemon reports it.
-fn active_waits(rpc: &mut RpcClient, workspace: &str) -> u64 {
-    rpc.call("workspace_list", json!({}))["workspaces"]
-        .as_array()
-        .expect("workspaces list")
-        .iter()
-        .find(|w| w["id"] == workspace)
-        .map(|w| w["active_waits"].as_u64().unwrap_or(0))
-        .unwrap_or(0)
-}
-
-/// Bounded poll of the daemon's `active_waits` (real server-side work).
-fn until_active_waits(rpc: &mut RpcClient, workspace: &str, expected: u64) {
-    let deadline = Instant::now() + RPC_TIMEOUT;
-    while active_waits(rpc, workspace) != expected {
-        assert!(
-            Instant::now() < deadline,
-            "active_waits for {workspace:?} never reached {expected}"
-        );
-        thread::sleep(Duration::from_millis(10));
     }
 }
 

@@ -29,8 +29,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 
+use self::http::Disconnect;
 use crate::cli::{DaemonTarget, client::Failure};
 use daemon::DaemonLink;
+use scry::daemon::catalog::Surface;
 
 /// `scry mcp` options.
 #[derive(Args, Debug, Clone, Default)]
@@ -39,7 +41,7 @@ pub struct McpArgs {
     /// (`status`, `workspaces`, `execute`) or `all`. Default: chosen by the
     /// daemon from the client's name (typed for every client today).
     #[arg(long, env = "SCRY_MCP_TOOLS", value_enum, value_name = "SURFACE")]
-    pub tools: Option<ToolSurface>,
+    pub tools: Option<Surface>,
 
     /// Serve MCP streamable HTTP on ADDR (`PORT` alone means
     /// 127.0.0.1:PORT) at `/mcp`, instead of stdio.
@@ -55,25 +57,6 @@ pub struct McpArgs {
         hide_env_values = true
     )]
     token: Option<String>,
-}
-
-/// `--tools` values: the daemon's surface names.
-#[derive(clap::ValueEnum, Debug, Clone, Copy)]
-pub enum ToolSurface {
-    Typed,
-    Compact,
-    All,
-}
-
-impl ToolSurface {
-    /// The wire name `tool_catalog` takes.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Typed => "typed",
-            Self::Compact => "compact",
-            Self::All => "all",
-        }
-    }
 }
 
 /// `HOST:PORT`, or a bare port on loopback.
@@ -98,14 +81,14 @@ struct Catalog {
 struct Proxy {
     daemon: DaemonLink,
     /// The `--tools` override forwarded to `tool_catalog`.
-    surface: Option<ToolSurface>,
+    surface: Option<Surface>,
     /// Fetched once per connection: the tool list is static
     /// (`listChanged: false`). Failures are not cached.
     catalog: Arc<OnceCell<Catalog>>,
 }
 
 impl Proxy {
-    fn new(daemon: DaemonLink, surface: Option<ToolSurface>) -> Self {
+    fn new(daemon: DaemonLink, surface: Option<Surface>) -> Self {
         Self {
             daemon,
             surface,
@@ -123,7 +106,7 @@ impl Proxy {
                         "tool_catalog",
                         json!({
                             "client": client,
-                            "surface": self.surface.map(ToolSurface::name),
+                            "surface": self.surface.map(Surface::name),
                         }),
                     )
                     .await?;
@@ -140,18 +123,10 @@ impl Proxy {
         match self.catalog(client).await {
             Ok(catalog) => catalog.instructions.clone(),
             Err(err) => {
-                eprintln!("scry mcp: cannot load the tool catalog: {}", describe(&err));
+                eprintln!("scry mcp: cannot load the tool catalog: {}", err);
                 None
             }
         }
-    }
-}
-
-fn describe(failure: &Failure) -> String {
-    match failure {
-        Failure::Rpc(err) => format!("{} (code {})", err.message, err.code),
-        Failure::Transport(err) => err.to_string(),
-        Failure::Protocol(msg) => msg.clone(),
     }
 }
 
@@ -203,7 +178,7 @@ impl ServerHandler for Proxy {
         let catalog = self
             .catalog(client_name(&context).as_deref())
             .await
-            .map_err(|err| McpError::internal_error(describe(&err), None))?;
+            .map_err(|err| McpError::internal_error(err.to_string(), None))?;
         Ok(ListToolsResult::with_all_items(catalog.tools.clone()))
     }
 
@@ -223,6 +198,7 @@ impl ServerHandler for Proxy {
             ));
         }
         let params = Value::Object(request.arguments.unwrap_or_default());
+        let args = params.clone();
         // Cancellation (`notifications/cancelled`, or rmcp's stdin-EOF drain
         // running out) drops the daemon call, closing its connection; the
         // daemon then cancels the work. rmcp drops the reply to a cancelled
@@ -231,12 +207,12 @@ impl ServerHandler for Proxy {
         let disconnect = context
             .extensions
             .get::<axum::http::request::Parts>()
-            .and_then(|parts| parts.extensions.get::<http::Disconnect>())
+            .and_then(|parts| parts.extensions.get::<Disconnect>())
             .map(|disconnect| disconnect.0.clone())
             .unwrap_or_default();
         tokio::select! {
             outcome = self.daemon.call(&request.name, params) => {
-                Ok(result::shape(&request.name, outcome).into())
+                Ok(result::shape(&request.name, &args, outcome).into())
             }
             () = context.ct.cancelled() => {
                 Ok(CallToolResult::error(vec![ContentBlock::text("cancelled")]).into())
@@ -296,7 +272,7 @@ pub fn run(target: DaemonTarget, args: &McpArgs) -> i32 {
 /// Serves HTTP until SIGINT/SIGTERM.
 async fn serve_http(
     daemon: DaemonLink,
-    tools: Option<ToolSurface>,
+    tools: Option<Surface>,
     addr: SocketAddr,
     token: Option<String>,
 ) -> i32 {

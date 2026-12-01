@@ -4,6 +4,7 @@
 
 pub mod a11y;
 pub mod daemon;
+pub mod mcp;
 
 use std::{
     collections::VecDeque,

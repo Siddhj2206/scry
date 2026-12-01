@@ -26,15 +26,7 @@ pub const MAX_STEPS: usize = 32;
 pub const WORKSPACES: MethodDef = MethodDef {
     name: "workspaces",
     scope: Scope::Daemon { mutating: true },
-    run: |call| {
-        Box::pin(async move {
-            let conn = RequestContext {
-                cancel: call.cancel,
-                peer_pid: call.peer_pid,
-            };
-            workspaces(&call.ctx, call.params, conn).await
-        })
-    },
+    run: |call| Box::pin(async move { workspaces(&call.ctx, call.conn(), call.params).await }),
     mcp: ToolMeta::new(
         "List, create or close workspaces. action \"create\" makes an isolated headless Wayland \
          workspace under an id you choose (repeating with the same options returns it; different \
@@ -68,8 +60,8 @@ enum Action {
 
 async fn workspaces(
     ctx: &Arc<DaemonContext>,
-    params: Value,
     conn: RequestContext,
+    params: Value,
 ) -> Result<Value, ErrorResponse> {
     let mut params = match params {
         Value::Null => Map::new(),
@@ -80,10 +72,6 @@ async fn workspaces(
         None => Action::default(),
         Some(action) => serde_json::from_value(action).map_err(ErrorResponse::invalid_params)?,
     };
-    let id = params
-        .get("id")
-        .or_else(|| params.get("workspace"))
-        .cloned();
     let (method, forwarded) = match action {
         Action::List => {
             if !params.is_empty() {
@@ -95,9 +83,14 @@ async fn workspaces(
         }
         Action::Create => ("workspace_create", Value::Object(params)),
         Action::Close => {
-            let id = id.ok_or_else(|| {
+            let id = params.remove("id").ok_or_else(|| {
                 ErrorResponse::invalid_params("action \"close\" needs the workspace \"id\"")
             })?;
+            if let Some(extra) = params.keys().next() {
+                return Err(ErrorResponse::invalid_params(format!(
+                    "action \"close\" takes only \"id\", not {extra:?}"
+                )));
+            }
             ("workspace_close", json!({"workspace": id}))
         }
     };
@@ -113,15 +106,7 @@ async fn workspaces(
 pub const EXECUTE: MethodDef = MethodDef {
     name: "execute",
     scope: Scope::Daemon { mutating: true },
-    run: |call| {
-        Box::pin(async move {
-            let conn = RequestContext {
-                cancel: call.cancel,
-                peer_pid: call.peer_pid,
-            };
-            execute(&call.ctx, call.params, conn).await
-        })
-    },
+    run: |call| Box::pin(async move { execute(&call.ctx, call.conn(), call.params).await }),
     mcp: ToolMeta::new(
         "Run typed scry tools as ordered steps in one call, e.g. [{\"tool\":\"get_tree\",\
          \"args\":{\"workspace\":\"w\"}}, {\"tool\":\"click_node\",\"args\":{...}}]. Each step \
@@ -148,7 +133,7 @@ pub const EXECUTE: MethodDef = MethodDef {
                         "additionalProperties": false
                     }
                 },
-                "return": {"type": "string", "enum": ["all", "last"], "description": "Return every step's result (default) or only the last one's."}
+                "return": {"type": "string", "enum": ["all", "last"], "description": "Return every step's result (default) or only the last one's; a failed batch always returns every step that ran."}
             })
         },
         &["steps"],
@@ -182,8 +167,8 @@ enum Keep {
 
 async fn execute(
     ctx: &Arc<DaemonContext>,
-    params: Value,
     conn: RequestContext,
+    params: Value,
 ) -> Result<Value, ErrorResponse> {
     let params: ExecuteParams =
         serde_json::from_value(params).map_err(ErrorResponse::invalid_params)?;
@@ -220,7 +205,9 @@ async fn execute(
             break;
         }
     }
-    if params.keep == Keep::Last {
+    // "last" trims only a successful batch: on failure the earlier steps
+    // stay so the caller sees what ran before the error.
+    if params.keep == Keep::Last && failed.is_none() {
         ran.drain(..ran.len().saturating_sub(1));
     }
     Ok(json!({"steps": ran, "failed": failed}))

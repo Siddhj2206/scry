@@ -5,10 +5,14 @@
 //! call still opens its own daemon connection.
 //!
 //! Security:
-//! - rmcp rejects a `Host` that isn't loopback (DNS rebinding) and any
-//!   `Origin` that isn't a loopback origin.
-//! - With a token, every request needs `Authorization: Bearer <token>`.
-//!   A non-loopback bind without a token is refused before binding.
+//! - rmcp rejects a `Host` that isn't loopback or the specific bind
+//!   address (DNS rebinding), and any `Origin` that isn't a loopback
+//!   origin. A wildcard bind (`0.0.0.0`, `[::]`) disables the `Host` check,
+//!   since clients reach it under names we can't know; the token is the
+//!   guard there.
+//! - With a token, every request needs `Authorization: Bearer <token>`
+//!   (scheme case-insensitive). A non-loopback bind without a token is
+//!   refused before binding.
 //!
 //! A dropped HTTP request cancels its tool call: [`guard`] hands each
 //! request a [`Disconnect`] token that is cancelled when hyper drops the
@@ -34,7 +38,9 @@ use rmcp::transport::streamable_http_server::{
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use super::{Proxy, ToolSurface, daemon::DaemonLink};
+use scry::daemon::catalog::Surface;
+
+use super::{Proxy, daemon::DaemonLink};
 
 /// The MCP endpoint's path.
 const ENDPOINT: &str = "/mcp";
@@ -70,7 +76,7 @@ impl std::fmt::Display for StartError {
 /// Serves MCP over HTTP on `addr` until `shutdown` is cancelled.
 pub(super) async fn serve(
     daemon: DaemonLink,
-    tools: Option<ToolSurface>,
+    tools: Option<Surface>,
     addr: SocketAddr,
     token: Option<String>,
     shutdown: CancellationToken,
@@ -154,12 +160,16 @@ async fn guard(
     })
 }
 
-/// Whether `Authorization` is `Bearer <expected>` (compared in constant
-/// time).
+/// Whether `Authorization` is `Bearer <expected>`, the scheme matched
+/// case-insensitively (RFC 7235). The token bytes are compared without
+/// early exit; a length mismatch returns at once, so only the token's
+/// length can leak through timing.
 fn bearer_matches(value: Option<&HeaderValue>, expected: &str) -> bool {
     let Some(given) = value
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
+        .and_then(|value| value.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token)
     else {
         return false;
     };

@@ -20,7 +20,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::daemon::{
-    catalog::ToolMeta,
+    catalog::{ToolMeta, schema},
     methods::a11y_common::{
         capture_limits, limits_json, observe_capture, resolve_ref, window_filter,
     },
@@ -51,12 +51,12 @@ pub const GET_TREE: MethodDef = MethodDef {
     .params(
         || {
             json!({
-                "window": {"type": "integer", "minimum": 0, "description": "Only this window."},
+                "window": schema::window("Only this window."),
                 "root_ref": {"type": "string", "description": "Only the subtree under this eN ref."},
-                "snapshot": {"type": "integer", "minimum": 0, "description": "Snapshot root_ref belongs to (default: the latest)."},
+                "snapshot": schema::snapshot("Snapshot root_ref belongs to (default: the latest)."),
                 "max_depth": {"type": "integer", "minimum": 1, "description": "Deepest tree level to include."},
                 "max_nodes": {"type": "integer", "minimum": 1, "description": "Most nodes to include before truncating."},
-                "deadline_ms": {"type": "integer", "minimum": 1, "description": "Bound on the AT-SPI2 walk in milliseconds."}
+                "deadline_ms": schema::deadline_ms("Bound on the AT-SPI2 walk in milliseconds.")
             })
         },
         &[],

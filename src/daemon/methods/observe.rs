@@ -26,7 +26,7 @@ use serde_json::{Map, Value, json};
 use crate::daemon::{
     a11y,
     canon::{self, FindQuery},
-    catalog::ToolMeta,
+    catalog::{ToolMeta, schema},
     methods::a11y_common::{
         capture_limits, limits_json, observe_capture, snapshot_evicted_error, window_filter,
     },
@@ -62,10 +62,10 @@ pub const TREE_FIND: MethodDef = MethodDef {
                 "match": {"type": "string", "enum": ["substring", "exact"], "description": "How name and text match (default substring)."},
                 "state": {"type": "array", "items": {"type": "string"}, "description": "States that must all be set, e.g. [focused]."},
                 "context": {"type": "integer", "minimum": 0, "description": "Lines of context around each match (default 2)."},
-                "window": {"type": "integer", "minimum": 0, "description": "Only this window."},
+                "window": schema::window("Only this window."),
                 "max_depth": {"type": "integer", "minimum": 1, "description": "Deepest tree level to include."},
                 "max_nodes": {"type": "integer", "minimum": 1, "description": "Most nodes to include before truncating."},
-                "deadline_ms": {"type": "integer", "minimum": 1, "description": "Bound on the AT-SPI2 walk in milliseconds."}
+                "deadline_ms": schema::deadline_ms("Bound on the AT-SPI2 walk in milliseconds.")
             })
         },
         &[],
@@ -96,7 +96,7 @@ pub const TREE_DIFF: MethodDef = MethodDef {
                 "from_snapshot": {"type": "integer", "minimum": 0, "description": "Baseline snapshot (default: the latest)."},
                 "max_depth": {"type": "integer", "minimum": 1, "description": "Deepest tree level to include."},
                 "max_nodes": {"type": "integer", "minimum": 1, "description": "Most nodes to include before truncating."},
-                "deadline_ms": {"type": "integer", "minimum": 1, "description": "Bound on the AT-SPI2 walk in milliseconds."}
+                "deadline_ms": schema::deadline_ms("Bound on the AT-SPI2 walk in milliseconds.")
             })
         },
         &[],

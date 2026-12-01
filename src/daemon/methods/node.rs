@@ -22,7 +22,7 @@ use crate::{
     Rect, WindowInfo,
     daemon::{
         a11y::{self, LiveNode, StaleRef},
-        catalog::ToolMeta,
+        catalog::{ToolMeta, schema},
         methods::{
             a11y_common::{ResolvedRef, resolve_ref, with_cancel_and_deadline},
             input::{button_label, button_param},
@@ -60,10 +60,10 @@ pub const CLICK_NODE: MethodDef = MethodDef {
     .params(
         || {
             json!({
-                "ref": {"type": "string", "description": "The eN ref from get_tree or tree_find."},
-                "snapshot": {"type": "integer", "minimum": 0, "description": "Snapshot the ref belongs to (default: the latest)."},
-                "deadline_ms": {"type": "integer", "minimum": 1, "description": "Bound on verification plus action in milliseconds."},
-                "button": {"type": "string", "enum": ["left", "right", "middle", "side", "extra", "forward", "back", "task"], "description": "Pointer button (default left)."},
+                "ref": schema::node_ref(),
+                "snapshot": schema::snapshot("Snapshot the ref belongs to (default: the latest)."),
+                "deadline_ms": schema::deadline_ms("Bound on verification plus action in milliseconds."),
+                "button": schema::button(),
                 "count": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Number of clicks (default 1)."}
             })
         },
@@ -93,9 +93,9 @@ pub const NODE_ACTION: MethodDef = MethodDef {
     .params(
         || {
             json!({
-                "ref": {"type": "string", "description": "The eN ref from get_tree or tree_find."},
-                "snapshot": {"type": "integer", "minimum": 0, "description": "Snapshot the ref belongs to (default: the latest)."},
-                "deadline_ms": {"type": "integer", "minimum": 1, "description": "Bound on verification plus action in milliseconds."},
+                "ref": schema::node_ref(),
+                "snapshot": schema::snapshot("Snapshot the ref belongs to (default: the latest)."),
+                "deadline_ms": schema::deadline_ms("Bound on verification plus action in milliseconds."),
                 "action": {"type": "string", "description": "Action name (default: the first action the node offers)."}
             })
         },

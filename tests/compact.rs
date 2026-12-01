@@ -186,3 +186,44 @@ fn execute_rejects_bad_batches_up_front() {
         json!([])
     );
 }
+
+/// `return: "last"` trims only a successful batch: when a step fails the
+/// earlier results are kept so the agent sees what ran before it.
+#[test]
+fn execute_return_last_keeps_earlier_steps_on_failure() {
+    let daemon = spawn_daemon();
+    let mut rpc = RpcClient::connect(&daemon.socket_path);
+    rpc.call("workspace_create", json!({"workspace": "l"}));
+
+    let result = rpc.call(
+        "execute",
+        json!({"steps": [
+            {"tool": "mark_set", "args": {"workspace": "l", "name": "before"}},
+            {"tool": "get_damage", "args": {"workspace": "l", "window": 999}},
+        ], "return": "last"}),
+    );
+    assert_eq!(result["failed"], 1, "{result}");
+    let all = steps(&result);
+    assert_eq!(all.len(), 2, "{result}");
+    assert_eq!(all[0]["ok"], true, "{result}");
+    assert_eq!(all[1]["ok"], false, "{result}");
+}
+
+/// `close` accepts only `id`, matching its `additionalProperties: false`
+/// schema: unknown keys and the undocumented `workspace` alias fail.
+#[test]
+fn workspaces_close_rejects_unknown_params() {
+    let daemon = spawn_daemon();
+    let mut rpc = RpcClient::connect(&daemon.socket_path);
+    rpc.call("workspace_create", json!({"workspace": "c"}));
+
+    for bad in [
+        json!({"action": "close", "id": "c", "bogus": 1}),
+        json!({"action": "close", "workspace": "c"}),
+    ] {
+        let err = rpc.call_err("workspaces", bad.clone());
+        assert_eq!(err.code, INVALID_PARAMS, "{bad}: {err:?}");
+    }
+    let live = rpc.call("workspace_list", json!({}))["workspaces"].clone();
+    assert_eq!(live.as_array().unwrap().len(), 1, "{live}");
+}

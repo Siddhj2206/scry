@@ -36,7 +36,11 @@ const EXIT_NO_DAEMON: i32 = 3;
 /// serves as typed-surface `instructions`, one bullet each. Tool names are
 /// Control API verbs (the CLI subcommands drive the same verbs).
 fn agent_guide_help() -> String {
-    let mut help = String::from("Agent guide (also served by `scry mcp` as MCP instructions):\n");
+    let mut help = String::from(
+        "Agent guide (also served by `scry mcp` as MCP instructions):\n  \
+         Names like spawn_app or workspace_create are MCP tool and Control API verb names;\n  \
+         on the CLI the same verbs are subcommands (e.g. `scry spawn`, `scry workspace create`).\n",
+    );
     for point in scry::daemon::guide::GUIDE {
         help.push_str("  - ");
         help.push_str(point.typed);
@@ -199,7 +203,7 @@ struct ToolCatalogArgs {
     client: Option<String>,
     /// Force a surface instead of choosing by client.
     #[arg(long, value_enum)]
-    surface: Option<mcp::ToolSurface>,
+    surface: Option<scry::daemon::catalog::Surface>,
 }
 
 #[derive(Subcommand)]
@@ -854,8 +858,8 @@ fn run_verb(cli: &Cli) -> i32 {
         Ok(rpc) => rpc,
         Err(code) => return code,
     };
-    match rpc.call(verb.name(), params) {
-        Ok(result) => report(&outcome, verb, &result, cli.json),
+    match rpc.call(verb.name(), params.clone()) {
+        Ok(result) => report(&outcome, verb, &params, &result, cli.json),
         Err(client::Failure::Rpc(err)) => {
             if cli.json {
                 eprintln!(
@@ -1417,7 +1421,7 @@ fn button_param(arg: &str) -> Value {
 // -- result rendering -----------------------------------------------------------------
 
 /// Prints a successful result per the outcome mode; returns the exit code.
-fn report(outcome: &Outcome, verb: Verb, result: &Value, json_mode: bool) -> i32 {
+fn report(outcome: &Outcome, verb: Verb, params: &Value, result: &Value, json_mode: bool) -> i32 {
     // File output applies in both modes before anything is printed.
     if let Outcome::Capture { out: Some(path) } = outcome {
         let bytes = result["data"]
@@ -1459,7 +1463,7 @@ fn report(outcome: &Outcome, verb: Verb, result: &Value, json_mode: bool) -> i32
             EXIT_OK
         }
         _ => {
-            println!("{}", format::render(verb, result, outcome));
+            println!("{}", format::render(verb, params, result, outcome));
             code
         }
     }

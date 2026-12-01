@@ -18,7 +18,7 @@ use crate::{
     CompositorEvent, Seq, WindowId, WindowInfo,
     daemon::{
         LIVENESS_INTERVAL,
-        catalog::ToolMeta,
+        catalog::{ToolMeta, schema},
         now_ms, pid_alive,
         protocol::{ErrorResponse, code},
         registry::{Workspace, commit_seq},
@@ -155,7 +155,7 @@ pub const WAIT_FOR_WINDOW: MethodDef = MethodDef {
                 "title": {"type": "string", "description": "Title to match."},
                 "title_match": {"type": "string", "enum": ["substring", "exact"], "description": "How title matches (default substring)."},
                 "pid": {"type": "integer", "minimum": 0, "description": "Pid of the owning client, e.g. from spawn_app."},
-                "timeout_ms": {"type": "integer", "minimum": 1, "description": "Give up with TIMEOUT after this many milliseconds (default 30000)."}
+                "timeout_ms": schema::timeout_ms()
             })
         },
         &[],
@@ -280,8 +280,8 @@ pub const WAIT_FOR_COMMIT: MethodDef = MethodDef {
         || {
             json!({
                 "after_seq": {"type": "integer", "minimum": 0, "description": "Only commits newer than this seq (default 0)."},
-                "window": {"type": "integer", "minimum": 0, "description": "Window id from list_windows or wait_for_window."},
-                "timeout_ms": {"type": "integer", "minimum": 1, "description": "Give up with TIMEOUT after this many milliseconds (default 30000)."}
+                "window": schema::window("Window id from list_windows or wait_for_window."),
+                "timeout_ms": schema::timeout_ms()
             })
         },
         &[],
@@ -368,7 +368,7 @@ pub const WAIT_FOR_IDLE: MethodDef = MethodDef {
         || {
             json!({
                 "quiet_ms": {"type": "integer", "minimum": 0, "description": "Required quiet period in milliseconds (default 250)."},
-                "timeout_ms": {"type": "integer", "minimum": 1, "description": "Give up with TIMEOUT after this many milliseconds (default 30000)."}
+                "timeout_ms": schema::timeout_ms()
             })
         },
         &[],

@@ -71,6 +71,16 @@ pub enum Failure {
     Protocol(String),
 }
 
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rpc(err) => write!(f, "{} (code {})", err.message, err.code),
+            Self::Transport(err) => err.fmt(f),
+            Self::Protocol(msg) => f.write_str(msg),
+        }
+    }
+}
+
 /// A blocking JSON-RPC 2.0 client on one control-socket connection.
 ///
 /// Used for exactly one verb per CLI invocation: connect, call, exit.

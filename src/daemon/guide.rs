@@ -90,20 +90,17 @@ pub const GUIDE: &[Point] = &[
 
 /// The guide written for the typed surface: one point per line.
 pub fn typed() -> String {
-    GUIDE
-        .iter()
-        .map(|point| point.typed)
-        .collect::<Vec<_>>()
-        .join("\n")
+    render(|point| point.typed)
 }
 
 /// The guide written for the compact surface: one point per line.
 pub fn compact() -> String {
-    GUIDE
-        .iter()
-        .map(|point| point.compact)
-        .collect::<Vec<_>>()
-        .join("\n")
+    render(|point| point.compact)
+}
+
+/// One line per point, written by `pick`.
+fn render(pick: fn(&Point) -> &'static str) -> String {
+    GUIDE.iter().map(pick).collect::<Vec<_>>().join("\n")
 }
 
 #[cfg(test)]

@@ -602,6 +602,12 @@ fn help_shows_the_agent_guide() {
     assert!(out.status.success(), "{}", stderr(&out));
     let help = stdout(&out);
     assert!(help.contains("Agent guide"), "{help}");
+    // CLI users know the verbs as subcommands; the guide says what its
+    // snake_case names are.
+    assert!(
+        help.contains("MCP tool and Control API verb names"),
+        "{help}"
+    );
     for point in scry::daemon::guide::GUIDE {
         assert!(
             help.contains(point.typed),
