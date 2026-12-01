@@ -50,7 +50,8 @@ pub const TREE_FIND: MethodDef = MethodDef {
         })
     },
     mcp: ToolMeta::new(
-        "Search the accessibility tree by role, name, text or state and return matching nodes with refs and context.",
+        "Search the accessibility tree by role, name, text or state and return matching nodes with refs \
+         and context. Cheaper than get_tree; act on the refs with click_node or node_action.",
     )
     .params(
         || {
@@ -86,7 +87,8 @@ pub const TREE_DIFF: MethodDef = MethodDef {
         })
     },
     mcp: ToolMeta::new(
-        "Diff an earlier tree snapshot against the live accessibility tree.",
+        "Diff an earlier tree snapshot against the live accessibility tree. Use it to verify what an \
+         action changed without re-reading the full tree.",
     )
     .params(
         || {

@@ -44,7 +44,9 @@ pub const GET_TREE: MethodDef = MethodDef {
         })
     },
     mcp: ToolMeta::new(
-        "Snapshot the fused window and AT-SPI2 accessibility tree. Nodes carry eN refs for click_node and node_action.",
+        "Snapshot the fused window and AT-SPI2 accessibility tree. Nodes carry eN refs to act on with \
+         click_node or node_action. Full trees are large: prefer tree_find to locate nodes and tree_diff \
+         to see what changed.",
     )
     .params(
         || {
