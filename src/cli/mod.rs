@@ -88,7 +88,7 @@ struct Cli {
 enum Commands {
     /// Run the scry daemon in the foreground.
     Daemon,
-    /// Serve the Control API as MCP tools over stdio (a stateless proxy
+    /// Serve the Control API as MCP tools over stdio or HTTP (a stateless proxy
     /// that auto-starts the daemon like any other command).
     Mcp(mcp::McpArgs),
     /// Create, list and close workspaces.
