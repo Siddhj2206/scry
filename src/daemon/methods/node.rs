@@ -21,8 +21,11 @@ use zbus::proxy::CacheProperties;
 use crate::{
     Rect, WindowInfo,
     daemon::{
-        a11y::{self, LiveNode, RefTarget, StaleRef, TreeSnapshot},
-        methods::input::{button_label, button_param},
+        a11y::{self, LiveNode, StaleRef},
+        methods::{
+            a11y_common::{ResolvedRef, resolve_ref, with_cancel_and_deadline},
+            input::{button_label, button_param},
+        },
         protocol::{ErrorResponse, code},
         registry::Workspace,
         router::{Call, MethodDef, Scope},
@@ -81,6 +84,10 @@ struct RefParams {
     /// Bound the a11y verification + action in milliseconds.
     #[serde(default)]
     deadline_ms: Option<u64>,
+    /// A pid whose death cancels the verb (alongside the socket peer's
+    /// `SO_PEERCRED` pid).
+    #[serde(default)]
+    client_pid: Option<u32>,
 }
 
 impl RefParams {
@@ -89,6 +96,23 @@ impl RefParams {
         self.deadline_ms
             .map(Duration::from_millis)
             .unwrap_or(DEFAULT_DEADLINE)
+    }
+
+    /// Resolves the ref against the workspace's retained snapshots.
+    fn resolve(&self, ws: &Workspace) -> Result<ResolvedRef, ErrorResponse> {
+        resolve_ref(ws, &self.node_ref, self.snapshot)
+    }
+
+    /// Runs the verb's a11y work under the shared cancellation
+    /// (disconnect, teardown, `client_pid`) and deadline envelope.
+    async fn with_cancel_and_deadline<T>(
+        &self,
+        verb: &'static str,
+        call: &Call,
+        ws: &Workspace,
+        work: impl std::future::Future<Output = Result<T, ErrorResponse>>,
+    ) -> Result<T, ErrorResponse> {
+        with_cancel_and_deadline(verb, call, ws, self.client_pid, self.deadline(), work).await
     }
 }
 
@@ -114,46 +138,6 @@ struct NodeActionParams {
     action: Option<String>,
 }
 
-/// Resolves `node_ref` against the workspace's retained snapshots into
-/// its staleness identity.
-fn resolve_ref(
-    ws: &Workspace,
-    ref_params: &RefParams,
-) -> Result<(TreeSnapshot, RefTarget), ErrorResponse> {
-    let snapshot = match ref_params.snapshot {
-        Some(id) => ws.tree_snapshot(id).ok_or_else(|| {
-            ErrorResponse::invalid_params_data(
-                format!("snapshot {id} is unknown or has been evicted"),
-                json!({
-                    "snapshot": id,
-                    "hint": "run get_tree to capture a fresh snapshot",
-                }),
-            )
-        })?,
-        None => ws.latest_tree_snapshot().ok_or_else(|| {
-            ErrorResponse::invalid_params(format!(
-                "ref {:?} cannot be resolved: no get_tree snapshot exists yet; \
-                 run get_tree first",
-                ref_params.node_ref
-            ))
-        })?,
-    };
-    let target = snapshot.lookup_ref(&ref_params.node_ref).ok_or_else(|| {
-        ErrorResponse::invalid_params_data(
-            format!(
-                "ref {:?} does not exist in snapshot {}",
-                ref_params.node_ref, snapshot.id
-            ),
-            json!({
-                "ref": ref_params.node_ref,
-                "snapshot_id": snapshot.id,
-                "hint": "run get_tree for fresh refs",
-            }),
-        )
-    })?;
-    Ok((snapshot, target))
-}
-
 /// Connects to the workspace's private a11y bus.
 async fn a11y_connection(ws: &Workspace) -> Result<zbus::Connection, ErrorResponse> {
     let address = ws.a11y_address().ok_or_else(|| {
@@ -173,80 +157,6 @@ async fn a11y_connection(ws: &Workspace) -> Result<zbus::Connection, ErrorRespon
         })
 }
 
-/// The structured `STALE_REF` failure: what drifted, the live values
-/// seen, and the re-snapshot hint.
-fn stale_error(
-    snapshot: &TreeSnapshot,
-    node_ref: &str,
-    target: &RefTarget,
-    stale: StaleRef,
-) -> ErrorResponse {
-    let drift = match stale.mismatch {
-        "role" => format!(
-            "its role changed from {:?} to {:?}",
-            target.role,
-            stale.actual_role.as_deref().unwrap_or("?")
-        ),
-        "name" => format!(
-            "its name changed from {:?} to {:?}",
-            target.name,
-            stale.actual_name.as_deref().unwrap_or("?")
-        ),
-        _ => format!(
-            "the node no longer exists{}",
-            stale
-                .detail
-                .as_deref()
-                .map(|d| format!(" ({d})"))
-                .unwrap_or_default()
-        ),
-    };
-    ErrorResponse::with_data(
-        code::STALE_REF,
-        format!(
-            "ref {node_ref:?} is stale: {drift}; run get_tree to re-snapshot and use a fresh ref"
-        ),
-        json!({
-            "ref": node_ref,
-            "snapshot_id": snapshot.id,
-            "mismatch": stale.mismatch,
-            "bus_name": target.bus_name,
-            "path": target.object_path,
-            "expected": {"role": target.role, "name": target.name},
-            "actual": {"role": stale.actual_role, "name": stale.actual_name},
-            "hint": "run get_tree to re-snapshot and use fresh refs",
-        }),
-    )
-}
-
-/// Wraps a ref-targeted verb's a11y work in the standard cancellation +
-/// deadline envelope shared by both verbs.
-async fn bounded<T>(
-    verb: &'static str,
-    call: &Call,
-    deadline: Duration,
-    work: impl std::future::Future<Output = Result<T, ErrorResponse>>,
-) -> Result<T, ErrorResponse> {
-    tokio::select! {
-        _ = call.cancel.cancelled() => {
-            Err(ErrorResponse::with_data(
-                code::CANCELLED,
-                format!("{verb} cancelled: client disconnected"),
-                json!({"reason": "disconnected"}),
-            ))
-        }
-        outcome = tokio::time::timeout(deadline, work) => {
-            outcome.map_err(|_| {
-                ErrorResponse::with_data(
-                    code::TIMEOUT,
-                    format!("{verb} exceeded its a11y deadline"),
-                    json!({"verb": verb}),
-                )
-            })?
-        }
-    }
-}
-
 // -- click_node ---------------------------------------------------------------------
 
 async fn click_node(ws: Arc<Workspace>, call: Call) -> Result<Value, ErrorResponse> {
@@ -259,57 +169,64 @@ async fn click_node(ws: Arc<Workspace>, call: Call) -> Result<Value, ErrorRespon
             "click count must be between 1 and 64, got {count}"
         )));
     }
-    let node_ref = params.ref_params.node_ref.clone();
-    let (snapshot, target) = resolve_ref(&ws, &params.ref_params)?;
+    let resolved = params.ref_params.resolve(&ws)?;
+    let target = &resolved.target;
 
-    let (center, reply) = bounded("click_node", &call, params.ref_params.deadline(), async {
-        let conn = a11y_connection(&ws).await?;
-        let live = a11y::verify_ref(&conn, &target)
-            .await
-            .map_err(|stale| stale_error(&snapshot, &node_ref, &target, stale))?;
+    let (center, reply) = params
+        .ref_params
+        .with_cancel_and_deadline("click_node", &call, &ws, async {
+            let conn = a11y_connection(&ws).await?;
+            let live = a11y::verify_ref(&conn, target)
+                .await
+                .map_err(|stale| resolved.stale_error(&stale))?;
 
-        // The node's fused center: live extents re-anchored on the
-        // window's current geometry when the peer serves `Component`,
-        // else the snapshot's fused bounds.
-        let reply = ws.call(|handle| handle.windows()).await?;
-        let window = reply
-            .value
-            .iter()
-            .find(|w| w.id == target.window_id)
-            .cloned()
-            .ok_or_else(|| window_gone_error(&snapshot, &node_ref, &target))?;
-        let bounds = fused_bounds(&conn, &snapshot, &target, &live, &window).await?;
-        let center = (
-            f64::from(bounds.x) + f64::from(bounds.width) / 2.0,
-            f64::from(bounds.y) + f64::from(bounds.height) / 2.0,
-        );
+            // The node's fused center: live extents re-anchored on the
+            // window's current geometry when the peer serves `Component`,
+            // else the snapshot's fused bounds.
+            let reply = ws.call(|handle| handle.windows()).await?;
+            let window = reply
+                .value
+                .iter()
+                .find(|w| w.id == target.window_id)
+                .cloned()
+                .ok_or_else(|| {
+                    // The window disappeared between snapshot and click: the
+                    // ref's fused coordinates are meaningless, so it is stale.
+                    resolved
+                        .stale_error(&StaleRef::missing("the node's window is gone".to_string()))
+                })?;
+            let bounds = fused_bounds(&conn, &resolved, &live, &window).await?;
+            let center = (
+                f64::from(bounds.x) + f64::from(bounds.width) / 2.0,
+                f64::from(bounds.y) + f64::from(bounds.height) / 2.0,
+            );
 
-        // Dispatch through the window-targeted pipeline: the owning
-        // window receives the click even under occlusion, and the press
-        // raises + focuses it (click-to-focus).
-        let window_id = target.window_id;
-        let local = (
-            center.0 - f64::from(window.geometry.x),
-            center.1 - f64::from(window.geometry.y),
-        );
-        let reply = ws
-            .call(move |handle| {
-                let mut ack =
-                    handle.move_pointer(PointerTarget::Window(window_id), local.0, local.1)?;
-                for _ in 0..count {
-                    handle.press_pointer_button(button)?;
-                    ack = handle.release_pointer_button(button)?;
-                }
-                Ok(ack)
-            })
-            .await?;
-        Ok((center, reply))
-    })
-    .await?;
+            // Dispatch through the window-targeted pipeline: the owning
+            // window receives the click even under occlusion, and the press
+            // raises + focuses it (click-to-focus).
+            let window_id = target.window_id;
+            let local = (
+                center.0 - f64::from(window.geometry.x),
+                center.1 - f64::from(window.geometry.y),
+            );
+            let reply = ws
+                .call(move |handle| {
+                    let mut ack =
+                        handle.move_pointer(PointerTarget::Window(window_id), local.0, local.1)?;
+                    for _ in 0..count {
+                        handle.press_pointer_button(button)?;
+                        ack = handle.release_pointer_button(button)?;
+                    }
+                    Ok(ack)
+                })
+                .await?;
+            Ok((center, reply))
+        })
+        .await?;
 
     Ok(json!({
-        "ref": node_ref,
-        "snapshot_id": snapshot.id,
+        "ref": resolved.node_ref,
+        "snapshot_id": resolved.snapshot.id,
         "window": target.window_id.0,
         "x": center.0,
         "y": center.1,
@@ -325,13 +242,14 @@ async fn click_node(ws: Arc<Workspace>, call: Call) -> Result<Value, ErrorRespon
 /// capture), else the snapshot's fused bounds.
 async fn fused_bounds(
     conn: &zbus::Connection,
-    snapshot: &TreeSnapshot,
-    target: &RefTarget,
+    resolved: &ResolvedRef,
     live: &LiveNode,
     window: &WindowInfo,
 ) -> Result<Rect, ErrorResponse> {
+    let target = &resolved.target;
     if let Some(extents) = live.extents {
-        let root = snapshot
+        let root = resolved
+            .snapshot
             .windows
             .iter()
             .find(|w| w.window_id == target.window_id)
@@ -355,128 +273,115 @@ async fn fused_bounds(
     })
 }
 
-/// The node's window disappeared between snapshot and click — the ref's
-/// fused coordinates are meaningless, so this reports `STALE_REF` too.
-fn window_gone_error(snapshot: &TreeSnapshot, node_ref: &str, target: &RefTarget) -> ErrorResponse {
-    stale_error(
-        snapshot,
-        node_ref,
-        target,
-        StaleRef {
-            mismatch: "missing",
-            actual_role: None,
-            actual_name: None,
-            detail: Some("the node's window is gone".to_string()),
-        },
-    )
-}
-
 // -- node_action --------------------------------------------------------------------
 
 async fn node_action(ws: Arc<Workspace>, call: Call) -> Result<Value, ErrorResponse> {
     let params: NodeActionParams =
         serde_json::from_value(call.params.clone()).map_err(ErrorResponse::invalid_params)?;
-    let node_ref = params.ref_params.node_ref.clone();
-    let (snapshot, target) = resolve_ref(&ws, &params.ref_params)?;
+    let resolved = params.ref_params.resolve(&ws)?;
+    let target = &resolved.target;
+    let node_ref = &resolved.node_ref;
 
-    let (action_name, index) = bounded("node_action", &call, params.ref_params.deadline(), async {
-        let conn = a11y_connection(&ws).await?;
-        let live = a11y::verify_ref(&conn, &target)
-            .await
-            .map_err(|stale| stale_error(&snapshot, &node_ref, &target, stale))?;
-        if !live.has_action {
-            return Err(ErrorResponse::invalid_params_data(
-                format!("ref {node_ref:?} exposes no org.a11y.atspi.Action interface"),
-                json!({
-                    "ref": node_ref,
-                    "hint": "this node cannot perform actions; use click_node instead",
-                }),
-            ));
-        }
-        let proxy = ActionProxy::builder(&conn)
-            .destination(target.bus_name.as_str())
-            .and_then(|b| b.path(target.object_path.as_str()))
-            .map_err(|err| {
+    let (action_name, index) = params
+        .ref_params
+        .with_cancel_and_deadline("node_action", &call, &ws, async {
+            let conn = a11y_connection(&ws).await?;
+            let live = a11y::verify_ref(&conn, target)
+                .await
+                .map_err(|stale| resolved.stale_error(&stale))?;
+            if !live.has_action {
+                return Err(ErrorResponse::invalid_params_data(
+                    format!("ref {node_ref:?} exposes no org.a11y.atspi.Action interface"),
+                    json!({
+                        "ref": node_ref,
+                        "hint": "this node cannot perform actions; use click_node instead",
+                    }),
+                ));
+            }
+            let proxy = ActionProxy::builder(&conn)
+                .destination(target.bus_name.as_str())
+                .and_then(|b| b.path(target.object_path.as_str()))
+                .map_err(|err| {
+                    ErrorResponse::new(
+                        code::INTERNAL,
+                        format!("invalid action proxy target: {err}"),
+                    )
+                })?
+                .cache_properties(CacheProperties::No)
+                .build()
+                .await
+                .map_err(|err| {
+                    ErrorResponse::new(
+                        code::INTERNAL,
+                        format!("failed to reach the node's Action interface: {err}"),
+                    )
+                })?;
+            let actions = proxy.get_actions().await.map_err(|err| {
                 ErrorResponse::new(
                     code::INTERNAL,
-                    format!("invalid action proxy target: {err}"),
-                )
-            })?
-            .cache_properties(CacheProperties::No)
-            .build()
-            .await
-            .map_err(|err| {
-                ErrorResponse::new(
-                    code::INTERNAL,
-                    format!("failed to reach the node's Action interface: {err}"),
+                    format!("failed to list the node's actions: {err}"),
                 )
             })?;
-        let actions = proxy.get_actions().await.map_err(|err| {
-            ErrorResponse::new(
-                code::INTERNAL,
-                format!("failed to list the node's actions: {err}"),
-            )
-        })?;
-        let (index, name) = match &params.action {
-            Some(name) => {
-                let index = actions
-                    .iter()
-                    .position(|action| action.name == *name)
-                    .ok_or_else(|| {
+            let (index, name) = match &params.action {
+                Some(name) => {
+                    let index = actions
+                        .iter()
+                        .position(|action| action.name == *name)
+                        .ok_or_else(|| {
+                            ErrorResponse::invalid_params_data(
+                                format!("ref {node_ref:?} does not offer action {name:?}"),
+                                json!({
+                                    "ref": node_ref,
+                                    "action": name,
+                                    "available": actions
+                                        .iter()
+                                        .map(|action| action.name.clone())
+                                        .collect::<Vec<_>>(),
+                                }),
+                            )
+                        })?;
+                    (index, name.clone())
+                }
+                None => {
+                    let first = actions.first().ok_or_else(|| {
                         ErrorResponse::invalid_params_data(
-                            format!("ref {node_ref:?} does not offer action {name:?}"),
+                            format!("ref {node_ref:?} offers no actions"),
                             json!({
                                 "ref": node_ref,
-                                "action": name,
-                                "available": actions
-                                    .iter()
-                                    .map(|action| action.name.clone())
-                                    .collect::<Vec<_>>(),
+                                "available": Vec::<String>::new(),
                             }),
                         )
                     })?;
-                (index, name.clone())
-            }
-            None => {
-                let first = actions.first().ok_or_else(|| {
-                    ErrorResponse::invalid_params_data(
-                        format!("ref {node_ref:?} offers no actions"),
-                        json!({
-                            "ref": node_ref,
-                            "available": Vec::<String>::new(),
-                        }),
-                    )
-                })?;
-                (0, first.name.clone())
-            }
-        };
-        let performed = proxy.do_action(index as i32).await.map_err(|err| {
-            ErrorResponse::new(
-                code::INTERNAL,
-                format!("DoAction({index}) on ref {node_ref:?} failed: {err}"),
-            )
-        })?;
-        if !performed {
-            return Err(ErrorResponse::with_data(
-                code::INTERNAL,
-                format!(
-                    "action {name:?} on ref {node_ref:?} was rejected by the application \
+                    (0, first.name.clone())
+                }
+            };
+            let performed = proxy.do_action(index as i32).await.map_err(|err| {
+                ErrorResponse::new(
+                    code::INTERNAL,
+                    format!("DoAction({index}) on ref {node_ref:?} failed: {err}"),
+                )
+            })?;
+            if !performed {
+                return Err(ErrorResponse::with_data(
+                    code::INTERNAL,
+                    format!(
+                        "action {name:?} on ref {node_ref:?} was rejected by the application \
                          (DoAction returned false)"
-                ),
-                json!({
-                    "ref": node_ref,
-                    "action": name,
-                    "action_index": index,
-                }),
-            ));
-        }
-        Ok((name, index))
-    })
-    .await?;
+                    ),
+                    json!({
+                        "ref": node_ref,
+                        "action": name,
+                        "action_index": index,
+                    }),
+                ));
+            }
+            Ok((name, index))
+        })
+        .await?;
 
     Ok(json!({
         "ref": node_ref,
-        "snapshot_id": snapshot.id,
+        "snapshot_id": resolved.snapshot.id,
         "window": target.window_id.0,
         "action": action_name,
         "action_index": index,

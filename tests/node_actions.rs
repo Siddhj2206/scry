@@ -24,6 +24,10 @@ use serde_json::{Value, json};
 
 /// The `STALE_REF` application error code (-32010).
 const STALE_REF: i64 = -32010;
+/// The `SNAPSHOT_EVICTED` application error code (-32011).
+const SNAPSHOT_EVICTED: i64 = -32011;
+/// The standard JSON-RPC `INVALID_PARAMS` code (-32602).
+const INVALID_PARAMS: i64 = -32602;
 /// The `READ_ONLY` application error code (-32003).
 const READ_ONLY: i64 = -32003;
 /// `BTN_LEFT` on the evdev wire.
@@ -437,10 +441,13 @@ fn stale_ref_on_removed_node() {
     assert!(find_node(&tree, |n| n["name"] == "OK").is_none());
 }
 
-/// Refs that never existed, and snapshots that were never taken, are
-/// caller errors — not `STALE_REF`.
+/// A ref resolved against a snapshot that was never taken, was evicted
+/// from the bounded history, or does not exist yet fails with
+/// `SNAPSHOT_EVICTED` (-32011) and a re-snapshot hint — the same contract
+/// `tree_diff` uses for its baseline. A ref that simply is not in a
+/// retained snapshot is a caller error (`INVALID_PARAMS`), not `STALE_REF`.
 #[test]
-fn unknown_ref_and_missing_snapshot_are_param_errors() {
+fn evicted_or_missing_snapshot_is_snapshot_evicted() {
     let daemon = spawn_daemon();
     let mut rpc = RpcClient::connect(&daemon.socket_path);
     let (_ws, socket) = create_workspace(&mut rpc, "fresh", json!({}));
@@ -456,18 +463,53 @@ fn unknown_ref_and_missing_snapshot_are_param_errors() {
     );
 
     // No snapshot at all yet.
-    let err = rpc.call_err("click_node", json!({"workspace": "fresh", "ref": "e1"}));
-    assert_ne!(err.code, STALE_REF);
-    assert!(
-        err.message.contains("get_tree"),
-        "should point at get_tree: {err:?}"
-    );
+    for verb in ["click_node", "node_action"] {
+        let err = rpc.call_err(verb, json!({"workspace": "fresh", "ref": "e1"}));
+        assert_eq!(err.code, SNAPSHOT_EVICTED, "{verb}: {err:?}");
+        assert!(
+            err.message.contains("get_tree"),
+            "{verb} should point at get_tree: {err:?}"
+        );
+        let data = err.data.expect("structured error data");
+        assert!(
+            data["hint"].as_str().unwrap().contains("get_tree"),
+            "{data}"
+        );
+    }
 
-    // A snapshot exists but the ref is not in it.
-    snapshot(&mut rpc, "fresh");
+    // A snapshot id that was never issued.
+    let first = snapshot(&mut rpc, "fresh")["snapshot_id"].as_u64().unwrap();
+    for verb in ["click_node", "node_action"] {
+        let err = rpc.call_err(
+            verb,
+            json!({"workspace": "fresh", "ref": "e1", "snapshot": 9999}),
+        );
+        assert_eq!(err.code, SNAPSHOT_EVICTED, "{verb}: {err:?}");
+        let data = err.data.expect("structured error data");
+        assert_eq!(data["snapshot"], 9999, "{data}");
+        assert!(
+            data["hint"].as_str().unwrap().contains("get_tree"),
+            "{data}"
+        );
+    }
+
+    // Push the first snapshot out of the bounded history (capacity 8).
+    for _ in 0..8 {
+        snapshot(&mut rpc, "fresh");
+    }
+    for verb in ["click_node", "node_action"] {
+        let err = rpc.call_err(
+            verb,
+            json!({"workspace": "fresh", "ref": "e1", "snapshot": first}),
+        );
+        assert_eq!(err.code, SNAPSHOT_EVICTED, "{verb}: {err:?}");
+        assert_eq!(err.data.unwrap()["snapshot"], first);
+    }
+
+    // A retained snapshot that simply lacks the ref: a caller error.
     for verb in ["click_node", "node_action"] {
         let err = rpc.call_err(verb, json!({"workspace": "fresh", "ref": "e99"}));
-        assert_ne!(err.code, STALE_REF, "{verb}: {err:?}");
+        assert_eq!(err.code, INVALID_PARAMS, "{verb}: {err:?}");
     }
 }
 
