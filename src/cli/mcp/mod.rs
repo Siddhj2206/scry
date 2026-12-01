@@ -35,6 +35,12 @@ use daemon::DaemonLink;
 /// `scry mcp` options.
 #[derive(Args, Debug, Clone, Default)]
 pub struct McpArgs {
+    /// The tool surface to serve: `typed` (one tool per verb), `compact`
+    /// (`status`, `workspaces`, `execute`) or `all`. Default: chosen by the
+    /// daemon from the client's name (typed for every client today).
+    #[arg(long, env = "SCRY_MCP_TOOLS", value_enum, value_name = "SURFACE")]
+    pub tools: Option<ToolSurface>,
+
     /// Serve MCP streamable HTTP on ADDR (`PORT` alone means
     /// 127.0.0.1:PORT) at `/mcp`, instead of stdio.
     #[arg(long, value_name = "ADDR", value_parser = parse_http_addr)]
@@ -49,6 +55,25 @@ pub struct McpArgs {
         hide_env_values = true
     )]
     token: Option<String>,
+}
+
+/// `--tools` values: the daemon's surface names.
+#[derive(clap::ValueEnum, Debug, Clone, Copy)]
+pub enum ToolSurface {
+    Typed,
+    Compact,
+    All,
+}
+
+impl ToolSurface {
+    /// The wire name `tool_catalog` takes.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Typed => "typed",
+            Self::Compact => "compact",
+            Self::All => "all",
+        }
+    }
 }
 
 /// `HOST:PORT`, or a bare port on loopback.
@@ -72,15 +97,18 @@ struct Catalog {
 #[derive(Clone)]
 struct Proxy {
     daemon: DaemonLink,
+    /// The `--tools` override forwarded to `tool_catalog`.
+    surface: Option<ToolSurface>,
     /// Fetched once per connection: the tool list is static
     /// (`listChanged: false`). Failures are not cached.
     catalog: Arc<OnceCell<Catalog>>,
 }
 
 impl Proxy {
-    fn new(daemon: DaemonLink) -> Self {
+    fn new(daemon: DaemonLink, surface: Option<ToolSurface>) -> Self {
         Self {
             daemon,
+            surface,
             catalog: Arc::new(OnceCell::new()),
         }
     }
@@ -91,7 +119,13 @@ impl Proxy {
             .get_or_try_init(|| async {
                 let reply = self
                     .daemon
-                    .call("tool_catalog", json!({"client": client}))
+                    .call(
+                        "tool_catalog",
+                        json!({
+                            "client": client,
+                            "surface": self.surface.map(ToolSurface::name),
+                        }),
+                    )
                     .await?;
                 serde_json::from_value(reply)
                     .map_err(|err| Failure::Protocol(format!("malformed tool catalog: {err}")))
@@ -236,9 +270,10 @@ pub fn run(target: DaemonTarget, args: &McpArgs) -> i32 {
     };
     let code = runtime.block_on(async {
         if let Some(addr) = args.http {
-            return serve_http(DaemonLink::new(target), addr, args.token.clone()).await;
+            let daemon = DaemonLink::new(target);
+            return serve_http(daemon, args.tools, addr, args.token.clone()).await;
         }
-        let proxy = Proxy::new(DaemonLink::new(target));
+        let proxy = Proxy::new(DaemonLink::new(target), args.tools);
         match proxy.serve(rmcp::transport::stdio_pipes()).await {
             Ok(running) => {
                 if let Err(err) = running.waiting().await {
@@ -259,7 +294,12 @@ pub fn run(target: DaemonTarget, args: &McpArgs) -> i32 {
 }
 
 /// Serves HTTP until SIGINT/SIGTERM.
-async fn serve_http(daemon: DaemonLink, addr: SocketAddr, token: Option<String>) -> i32 {
+async fn serve_http(
+    daemon: DaemonLink,
+    tools: Option<ToolSurface>,
+    addr: SocketAddr,
+    token: Option<String>,
+) -> i32 {
     let token = token.filter(|token| !token.is_empty());
     let shutdown = tokio_util::sync::CancellationToken::new();
     let stop = shutdown.clone();
@@ -280,7 +320,7 @@ async fn serve_http(daemon: DaemonLink, addr: SocketAddr, token: Option<String>)
         }
         stop.cancel();
     });
-    match http::serve(daemon, addr, token, shutdown).await {
+    match http::serve(daemon, tools, addr, token, shutdown).await {
         Ok(()) => super::EXIT_OK,
         Err(err) => {
             eprintln!("scry mcp: {err}");

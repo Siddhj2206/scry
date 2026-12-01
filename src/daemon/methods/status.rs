@@ -41,7 +41,8 @@ pub const STATUS: MethodDef = MethodDef {
             })
         },
         &[],
-    ),
+    )
+    .compact(),
 };
 
 /// Bound on the per-workspace AT-SPI2 registry query: a wedged registry

@@ -146,6 +146,60 @@ enum Commands {
     PortalHistory(PortalHistoryArgs),
     /// Diagnostic status of the daemon and its workspaces.
     Status(StatusArgs),
+    /// List, create or close workspaces (the compact-surface `workspaces`
+    /// tool).
+    Workspaces(WorkspacesArgs),
+    /// Run a batch of tool steps from a JSON file (the compact-surface
+    /// `execute` tool).
+    Execute(ExecuteArgs),
+    /// Show the MCP tool surface and instructions a client would get.
+    ToolCatalog(ToolCatalogArgs),
+}
+
+#[derive(Args)]
+struct WorkspacesArgs {
+    /// What to do.
+    #[arg(value_enum, default_value_t = WorkspacesAction::List)]
+    action: WorkspacesAction,
+    /// The workspace id (create and close).
+    id: Option<String>,
+    /// create: reject mutating verbs (fixed at creation time).
+    #[arg(long)]
+    read_only: bool,
+    /// create: exempt the workspace from idle auto-cleanup.
+    #[arg(long)]
+    keep_open: bool,
+    /// create: idle TTL in milliseconds (overrides the daemon default).
+    #[arg(long, value_name = "MS")]
+    idle_ttl_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum WorkspacesAction {
+    List,
+    Create,
+    Close,
+}
+
+#[derive(Args)]
+struct ExecuteArgs {
+    /// A JSON file holding the steps: an array of `{"tool", "args"}`, or
+    /// `{"steps": [...], "return": "all"|"last"}`. `-` reads stdin.
+    #[arg(long, value_name = "FILE")]
+    file: PathBuf,
+    /// Return only the last step's result (overrides the file's `return`).
+    #[arg(long)]
+    last: bool,
+}
+
+#[derive(Args)]
+struct ToolCatalogArgs {
+    /// The MCP client name to choose the surface for.
+    #[arg(long, value_name = "NAME")]
+    client: Option<String>,
+    /// Force a surface instead of choosing by client.
+    #[arg(long, value_enum)]
+    surface: Option<mcp::ToolSurface>,
 }
 
 #[derive(Subcommand)]
@@ -1265,6 +1319,65 @@ fn build_request(command: &Commands) -> Result<(Verb, Value, Outcome), String> {
             };
             (Verb::Status, params, Outcome::Default)
         }
+        C::Workspaces(args) => {
+            let params = match args.action {
+                WorkspacesAction::List => json!({"action": "list"}),
+                WorkspacesAction::Create | WorkspacesAction::Close => {
+                    let Some(id) = &args.id else {
+                        return Err("workspaces create/close needs the workspace ID".into());
+                    };
+                    if args.action == WorkspacesAction::Close {
+                        json!({"action": "close", "id": id})
+                    } else {
+                        let mut params = json!({
+                            "action": "create",
+                            "id": id,
+                            "readOnly": args.read_only,
+                            "keepOpen": args.keep_open,
+                        });
+                        if let Some(ttl) = args.idle_ttl_ms {
+                            params["idleTtlMs"] = json!(ttl);
+                        }
+                        params
+                    }
+                }
+            };
+            (Verb::Workspaces, params, Outcome::Default)
+        }
+        C::Execute(args) => {
+            let text = if args.file.as_os_str() == "-" {
+                std::io::read_to_string(std::io::stdin())
+            } else {
+                std::fs::read_to_string(&args.file)
+            }
+            .map_err(|err| format!("cannot read {}: {err}", args.file.display()))?;
+            let file: Value = serde_json::from_str(&text)
+                .map_err(|err| format!("{} is not JSON: {err}", args.file.display()))?;
+            let mut params = match file {
+                Value::Array(_) => json!({"steps": file}),
+                Value::Object(_) => file,
+                _ => {
+                    return Err(format!(
+                        "{} must hold a steps array or {{\"steps\": [...]}}",
+                        args.file.display()
+                    ));
+                }
+            };
+            if args.last {
+                params["return"] = json!("last");
+            }
+            (Verb::Execute, params, Outcome::Default)
+        }
+        C::ToolCatalog(args) => {
+            let mut params = json!({});
+            if let Some(client) = &args.client {
+                params["client"] = json!(client);
+            }
+            if let Some(surface) = args.surface {
+                params["surface"] = json!(surface.name());
+            }
+            (Verb::ToolCatalog, params, Outcome::Default)
+        }
     })
 }
 
@@ -1316,9 +1429,15 @@ fn report(outcome: &Outcome, verb: Verb, result: &Value, json_mode: bool) -> i32
             return EXIT_ERROR;
         }
     }
+    // A batch that stopped at a failing step is a failed command.
+    let code = if verb == Verb::Execute && !result["failed"].is_null() {
+        EXIT_ERROR
+    } else {
+        EXIT_OK
+    };
     if json_mode {
         println!("{}", serde_json::to_string(result).unwrap_or_default());
-        return EXIT_OK;
+        return code;
     }
     match outcome {
         Outcome::ClipboardGet => {
@@ -1341,7 +1460,7 @@ fn report(outcome: &Outcome, verb: Verb, result: &Value, json_mode: bool) -> i32
         }
         _ => {
             println!("{}", format::render(verb, result, outcome));
-            EXIT_OK
+            code
         }
     }
 }

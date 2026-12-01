@@ -77,11 +77,17 @@ pub enum Verb {
     PortalHistory,
     /// `status`.
     Status,
+    /// `workspaces` (compact surface).
+    Workspaces,
+    /// `execute` (compact surface).
+    Execute,
+    /// `tool_catalog`.
+    ToolCatalog,
 }
 
 impl Verb {
     /// Every verb, in Control API registration order.
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 36] = [
         Self::WorkspaceCreate,
         Self::WorkspaceList,
         Self::WorkspaceClose,
@@ -115,6 +121,9 @@ impl Verb {
         Self::PortalScriptClear,
         Self::PortalHistory,
         Self::Status,
+        Self::Workspaces,
+        Self::Execute,
+        Self::ToolCatalog,
     ];
 
     /// The verb whose wire method is `name`, if the CLI knows it.
@@ -158,6 +167,9 @@ impl Verb {
             Self::PortalScriptClear => "portal_script_clear",
             Self::PortalHistory => "portal_history",
             Self::Status => "status",
+            Self::Workspaces => "workspaces",
+            Self::Execute => "execute",
+            Self::ToolCatalog => "tool_catalog",
         }
     }
 }
@@ -488,7 +500,83 @@ pub fn render(verb: Verb, r: &Value, outcome: &Outcome) -> String {
         Verb::PortalHistory => format_portal_history(r),
         Verb::Status => format_status(r),
         Verb::ClipboardGet => serde_json::to_string_pretty(r).unwrap_or_default(),
+        // `workspaces` returns whichever workspace verb it forwarded to.
+        Verb::Workspaces => {
+            let forwarded = if r.get("workspaces").is_some() {
+                Verb::WorkspaceList
+            } else if r.get("closed").is_some() {
+                Verb::WorkspaceClose
+            } else {
+                Verb::WorkspaceCreate
+            };
+            render(forwarded, r, outcome)
+        }
+        Verb::Execute => r["steps"]
+            .as_array()
+            .map(|steps| {
+                steps
+                    .iter()
+                    .map(|step| {
+                        let head = step_head(step);
+                        match step_error(step) {
+                            Some(error) => format!("{head} failed: {error}"),
+                            None => format!(
+                                "{head}: {}",
+                                render_tool(step["tool"].as_str().unwrap_or("?"), &step["result"])
+                            ),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default(),
+        Verb::ToolCatalog => {
+            let tools = r["tools"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let mut out = format!(
+                "surface {}: {} tools",
+                r["surface"].as_str().unwrap_or("?"),
+                tools.len()
+            );
+            for tool in tools {
+                out.push_str("\n  ");
+                out.push_str(tool["name"].as_str().unwrap_or("?"));
+            }
+            out
+        }
     }
+}
+
+/// The compact text rendering of one tool's result, by tool name: the
+/// verb's human line where it has one, compact JSON otherwise.
+pub fn render_tool(tool: &str, payload: &Value) -> String {
+    match Verb::from_name(tool) {
+        // No dedicated compact rendering (the CLI pretty-prints these).
+        None | Some(Verb::GetChangesSince | Verb::ClipboardGet) => payload.to_string(),
+        Some(verb) => render(verb, payload, &Outcome::Default),
+    }
+}
+
+/// `[<index>] <tool>`: how an `execute` step is named in text.
+pub fn step_head(step: &Value) -> String {
+    format!(
+        "[{}] {}",
+        step["index"],
+        step["tool"].as_str().unwrap_or("?")
+    )
+}
+
+/// A failed `execute` step's `<NAME>: <message>`, or `None` if it
+/// succeeded.
+pub fn step_error(step: &Value) -> Option<String> {
+    if step["ok"].as_bool() != Some(false) {
+        return None;
+    }
+    let error = &step["error"];
+    Some(format!(
+        "{}: {}",
+        error["name"].as_str().unwrap_or("ERROR"),
+        error["message"].as_str().unwrap_or_default()
+    ))
 }
 
 /// The friendly name of a portal `Response` code.
