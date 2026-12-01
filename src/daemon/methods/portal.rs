@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::daemon::{
+    portal::{RESPONSE_ACCEPT, RESPONSE_CANCEL, RESPONSE_CLOSE},
     protocol::ErrorResponse,
     registry::Workspace,
     router::{MethodDef, Scope},
@@ -75,9 +76,9 @@ impl ResponseSpec {
         match self {
             Self::Code(code) => Ok(*code),
             Self::Named(name) => match name.to_ascii_lowercase().as_str() {
-                "accept" | "accepted" | "ok" | "success" => Ok(0),
-                "cancel" | "cancelled" | "canceled" | "reject" | "rejected" => Ok(1),
-                "close" | "closed" | "ended" => Ok(2),
+                "accept" | "accepted" | "ok" | "success" => Ok(RESPONSE_ACCEPT),
+                "cancel" | "cancelled" | "canceled" | "reject" | "rejected" => Ok(RESPONSE_CANCEL),
+                "close" | "closed" | "ended" => Ok(RESPONSE_CLOSE),
                 other => Err(format!(
                     "unknown portal response {other:?}: \
                      use \"accept\", \"cancel\", \"close\" or a code 0–2"
@@ -108,7 +109,7 @@ async fn script_set(ws: Arc<Workspace>, params: Value) -> Result<Value, ErrorRes
         .map(|spec| spec.code())
         .transpose()
         .map_err(ErrorResponse::invalid_params)?
-        .unwrap_or(crate::daemon::portal::RESPONSE_ACCEPT);
+        .unwrap_or(RESPONSE_ACCEPT);
     let queued = ws
         .portal()
         .script_set(&params.interface, response, params.uris.clone())?;

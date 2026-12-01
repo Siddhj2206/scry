@@ -27,9 +27,10 @@ use crate::daemon::{
 };
 
 /// Inherited host-bus variables scrubbed from every spawned child's
-/// environment. The workspace's private addresses are injected in their
-/// place (when the buses are up); caller overrides still win.
-const SCRUBBED_BUS_ENV: &[&str] = &[
+/// environment — managed apps and the workspace's own bus daemons alike.
+/// The workspace's private addresses are injected in their place (when
+/// the buses are up); caller overrides still win.
+pub(crate) const SCRUBBED_BUS_ENV: &[&str] = &[
     "DBUS_SESSION_BUS_ADDRESS",
     "DBUS_SYSTEM_BUS_ADDRESS",
     "DBUS_STARTER_ADDRESS",
