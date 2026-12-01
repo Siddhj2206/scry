@@ -29,6 +29,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 
+use self::http::Disconnect;
 use crate::cli::{DaemonTarget, client::Failure};
 use daemon::DaemonLink;
 
@@ -224,7 +225,7 @@ impl ServerHandler for Proxy {
         let disconnect = context
             .extensions
             .get::<axum::http::request::Parts>()
-            .and_then(|parts| parts.extensions.get::<http::Disconnect>())
+            .and_then(|parts| parts.extensions.get::<Disconnect>())
             .map(|disconnect| disconnect.0.clone())
             .unwrap_or_default();
         tokio::select! {

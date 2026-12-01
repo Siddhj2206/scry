@@ -480,6 +480,19 @@ fn loopback_bind_with_token_enforces_it() {
         raw.initialize_status(&[("Authorization", "Bearer t0k")]),
         200
     );
+    // The auth scheme is case-insensitive (RFC 7235); the token is not.
+    assert_eq!(
+        raw.initialize_status(&[("Authorization", "bearer t0k")]),
+        200
+    );
+    assert_eq!(
+        raw.initialize_status(&[("Authorization", "BEARER t0k")]),
+        200
+    );
+    assert_eq!(
+        raw.initialize_status(&[("Authorization", "Bearer T0K")]),
+        401
+    );
 }
 
 // -- dropped requests --------------------------------------------------------------
