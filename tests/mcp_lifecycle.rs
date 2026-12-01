@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::daemon::{RPC_TIMEOUT, RpcClient, spawn_daemon};
+use common::daemon::{RPC_TIMEOUT, RpcClient, spawn_daemon, until_active_waits};
 use serde_json::{Value, json};
 
 /// How long `scry mcp` may take to exit after stdin closes. rmcp drains
@@ -154,29 +154,6 @@ impl Drop for RawMcp {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-    }
-}
-
-/// The workspace's in-flight wait count as the daemon reports it.
-fn active_waits(rpc: &mut RpcClient, workspace: &str) -> u64 {
-    rpc.call("workspace_list", json!({}))["workspaces"]
-        .as_array()
-        .expect("workspaces list")
-        .iter()
-        .find(|w| w["id"] == workspace)
-        .map(|w| w["active_waits"].as_u64().unwrap_or(0))
-        .unwrap_or(0)
-}
-
-/// Bounded poll of the daemon's `active_waits` (real server-side work).
-fn until_active_waits(rpc: &mut RpcClient, workspace: &str, expected: u64) {
-    let deadline = Instant::now() + RPC_TIMEOUT;
-    while active_waits(rpc, workspace) != expected {
-        assert!(
-            Instant::now() < deadline,
-            "active_waits for {workspace:?} never reached {expected}"
-        );
-        thread::sleep(Duration::from_millis(10));
     }
 }
 

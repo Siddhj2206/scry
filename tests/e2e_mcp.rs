@@ -18,25 +18,12 @@
 
 mod common;
 
-use std::{
-    io::{BufRead, BufReader},
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant},
-};
+use std::path::{Path, PathBuf};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use common::daemon::spawn_daemon;
-use rmcp::{
-    RoleClient, ServiceExt,
-    model::{
-        CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, Implementation,
-    },
-    service::RunningService,
-    transport::{
-        ConfigureCommandExt, StreamableHttpClientTransport, TokioChildProcess,
-        streamable_http_client::StreamableHttpClientTransportConfig,
-    },
+use common::{
+    daemon::spawn_daemon,
+    mcp::{Mcp, Transport, serve},
 };
 use serde_json::{Value, json};
 
@@ -45,7 +32,6 @@ const WORKSPACE: &str = "mcp-e2e";
 const WAIT_TIMEOUT_MS: u64 = 12_000;
 const POLL_QUIET_MS: u64 = 250;
 const POLL_ROUNDS: usize = 40;
-const START_BOUND: Duration = Duration::from_secs(15);
 /// Where `scry` looks for `at-spi2-registryd` beyond `PATH`.
 const REGISTRY_DIRS: &[&str] = &["/usr/libexec", "/usr/lib/at-spi2-core", "/usr/lib"];
 
@@ -69,157 +55,10 @@ fn skip_reason() -> Option<String> {
     (!has_registry).then(|| "at-spi2-registryd not installed (AT-SPI2 binaries missing)".into())
 }
 
-/// How the MCP client reaches `scry mcp`.
-enum Transport {
+/// Which transport the flow runs over.
+enum Via {
     Stdio,
     Http,
-}
-
-/// A synchronous rmcp client over either transport. Owns the `--http`
-/// server process when there is one.
-struct Mcp {
-    rt: tokio::runtime::Runtime,
-    client: Option<RunningService<RoleClient, ClientConfig>>,
-    server: Option<Child>,
-}
-
-impl Mcp {
-    fn connect(transport: Transport, socket: &Path) -> Self {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        let config = ClientConfig::new(
-            ClientCapabilities::default(),
-            Implementation::new("scry-e2e-client", "0"),
-        );
-        let (client, server) = match transport {
-            Transport::Stdio => {
-                let client = rt.block_on(async {
-                    let child = TokioChildProcess::new(
-                        tokio::process::Command::new(env!("CARGO_BIN_EXE_scry")).configure(|cmd| {
-                            cmd.arg("--socket").arg(socket).arg("mcp");
-                        }),
-                    )
-                    .expect("failed to spawn scry mcp");
-                    tokio::time::timeout(Duration::from_secs(30), config.serve(child))
-                        .await
-                        .expect("initialize timed out")
-                        .expect("initialize failed")
-                });
-                (client, None)
-            }
-            Transport::Http => {
-                let (server, url) = spawn_http_server(socket);
-                let client = rt.block_on(async {
-                    let transport = StreamableHttpClientTransport::from_config(
-                        StreamableHttpClientTransportConfig::with_uri(url),
-                    );
-                    tokio::time::timeout(Duration::from_secs(30), config.serve(transport))
-                        .await
-                        .expect("initialize timed out")
-                        .expect("initialize failed")
-                });
-                (client, Some(server))
-            }
-        };
-        Self {
-            rt,
-            client: Some(client),
-            server,
-        }
-    }
-
-    /// Calls a tool, asserting protocol- and tool-level success.
-    fn call(&self, name: &str, args: Value) -> CallToolResult {
-        let params = CallToolRequestParams::new(name.to_string())
-            .with_arguments(args.as_object().expect("object args").clone());
-        let result = self
-            .rt
-            .block_on(async {
-                tokio::time::timeout(
-                    Duration::from_secs(30),
-                    self.client.as_ref().unwrap().call_tool(params),
-                )
-                .await
-                .expect("tools/call timed out")
-            })
-            .expect("protocol error");
-        assert_ne!(
-            result.is_error,
-            Some(true),
-            "{name} failed: {}",
-            text(&result)
-        );
-        result
-    }
-
-    /// Calls a tool and returns its structured payload.
-    fn call_json(&self, name: &str, args: Value) -> Value {
-        self.call(name, args)
-            .structured_content
-            .unwrap_or_else(|| panic!("{name}: no structuredContent"))
-    }
-}
-
-impl Drop for Mcp {
-    fn drop(&mut self) {
-        if let Some(client) = self.client.take() {
-            let _ = self.rt.block_on(client.cancel());
-        }
-        if let Some(mut server) = self.server.take() {
-            let _ = server.kill();
-            let _ = server.wait();
-        }
-    }
-}
-
-/// Starts `scry mcp --http 127.0.0.1:0` and reads its URL from stderr.
-fn spawn_http_server(socket: &Path) -> (Child, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_scry"))
-        .arg("--socket")
-        .arg(socket)
-        .args(["mcp", "--http", "127.0.0.1:0"])
-        .env_remove("SCRY_MCP_TOKEN")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("failed to spawn scry mcp --http");
-    let stderr = child.stderr.take().unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            eprintln!("[scry mcp] {line}");
-            let _ = tx.send(line);
-        }
-    });
-    let deadline = Instant::now() + START_BOUND;
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(left) {
-            Ok(line) => {
-                if let Some(at) = line.find("http://") {
-                    return (child, line[at..].trim().to_string());
-                }
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("scry mcp --http did not announce its endpoint");
-            }
-        }
-    }
-}
-
-fn text(result: &CallToolResult) -> String {
-    result
-        .content
-        .iter()
-        .filter_map(|c| c.as_text().map(|t| t.text.clone()))
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn settle(mcp: &Mcp) {
@@ -269,13 +108,24 @@ fn await_process_exit(mcp: &Mcp, pid: u64) -> Value {
 }
 
 /// The shared flow: everything goes through MCP tool calls.
-fn zenity_flow(transport: Transport) {
+fn zenity_flow(via: Via) {
     if let Some(reason) = skip_reason() {
         eprintln!("skipping: {reason}");
         return;
     }
     let daemon = spawn_daemon();
-    let mcp = Mcp::connect(transport, &daemon.socket_path);
+    // Declared before `mcp` so the client closes before the server dies.
+    let server;
+    let mcp = match via {
+        Via::Stdio => Mcp::stdio(&daemon.socket_path),
+        Via::Http => {
+            server = serve(&daemon.socket_path);
+            Mcp::connect(Transport::Http {
+                url: &server.url,
+                token: None,
+            })
+        }
+    };
 
     mcp.call("workspace_create", json!({"workspace": WORKSPACE}));
     let spawned = mcp.call_json(
@@ -366,11 +216,11 @@ fn zenity_flow(transport: Transport) {
 #[test]
 #[ignore = "opt-in real-app e2e: needs zenity (GTK4) and at-spi2-registryd"]
 fn zenity_gtk4_flow_over_mcp_stdio() {
-    zenity_flow(Transport::Stdio);
+    zenity_flow(Via::Stdio);
 }
 
 #[test]
 #[ignore = "opt-in real-app e2e: needs zenity (GTK4) and at-spi2-registryd"]
 fn zenity_gtk4_flow_over_mcp_http() {
-    zenity_flow(Transport::Http);
+    zenity_flow(Via::Http);
 }

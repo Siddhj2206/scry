@@ -8,132 +8,15 @@
 
 mod common;
 
-use std::{collections::HashSet, ffi::OsString, path::Path, path::PathBuf, time::Duration};
+use std::{collections::HashSet, path::Path, path::PathBuf, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use common::a11y;
-use rmcp::{
-    RoleClient, ServiceError, ServiceExt,
-    model::{
-        CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, Implementation,
-        Tool,
-    },
-    service::RunningService,
-    transport::{ConfigureCommandExt, TokioChildProcess},
+use common::{
+    a11y,
+    mcp::{Mcp, Transport, find_role, structured, text},
 };
+use rmcp::ServiceError;
 use serde_json::{Value, json};
-
-/// A synchronous wrapper around an rmcp client talking to `scry mcp`.
-struct Mcp {
-    rt: tokio::runtime::Runtime,
-    client: Option<RunningService<RoleClient, ClientConfig>>,
-}
-
-impl Mcp {
-    /// Spawns `scry <args> mcp` with extra environment and runs `initialize`.
-    fn spawn(args: &[OsString], env: &[(&str, &Path)]) -> Self {
-        Self::spawn_with(args, &[], env)
-    }
-
-    /// Spawns `scry <args> mcp <mcp_args>` with extra environment and runs
-    /// `initialize`.
-    fn spawn_with(args: &[OsString], mcp_args: &[&str], env: &[(&str, &Path)]) -> Self {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        let client = rt.block_on(async {
-            let transport = TokioChildProcess::new(
-                tokio::process::Command::new(env!("CARGO_BIN_EXE_scry")).configure(|cmd| {
-                    cmd.args(args).arg("mcp").args(mcp_args);
-                    for (key, value) in env {
-                        cmd.env(key, value);
-                    }
-                }),
-            )
-            .expect("failed to spawn scry mcp");
-            let config = ClientConfig::new(
-                ClientCapabilities::default(),
-                Implementation::new("scry-test-client", "0"),
-            );
-            tokio::time::timeout(Duration::from_secs(30), config.serve(transport))
-                .await
-                .expect("initialize timed out")
-                .expect("initialize failed")
-        });
-        Self {
-            rt,
-            client: Some(client),
-        }
-    }
-
-    /// `scry --socket <socket> mcp` against a test daemon.
-    fn connect(socket: &Path) -> Self {
-        Self::spawn(&["--socket".into(), socket.into()], &[])
-    }
-
-    fn client(&self) -> &RunningService<RoleClient, ClientConfig> {
-        self.client.as_ref().unwrap()
-    }
-
-    fn instructions(&self) -> Option<String> {
-        self.client().peer_info().unwrap().instructions.clone()
-    }
-
-    fn tools(&self) -> Vec<Tool> {
-        self.rt
-            .block_on(self.client().list_all_tools())
-            .expect("tools/list failed")
-    }
-
-    fn try_call(&self, name: &str, args: Value) -> Result<CallToolResult, ServiceError> {
-        let params = CallToolRequestParams::new(name.to_string())
-            .with_arguments(args.as_object().expect("object args").clone());
-        self.rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(30), self.client().call_tool(params))
-                .await
-                .expect("tools/call timed out")
-        })
-    }
-
-    /// Calls a tool, asserting it succeeded at both protocol and tool level.
-    fn call(&self, name: &str, args: Value) -> CallToolResult {
-        let result = self.try_call(name, args).expect("protocol error");
-        assert_ne!(
-            result.is_error,
-            Some(true),
-            "{name} failed: {:?}",
-            text(&result)
-        );
-        result
-    }
-}
-
-impl Drop for Mcp {
-    fn drop(&mut self) {
-        if let Some(client) = self.client.take() {
-            let _ = self.rt.block_on(client.cancel());
-        }
-    }
-}
-
-/// The concatenated text content of a result.
-fn text(result: &CallToolResult) -> String {
-    result
-        .content
-        .iter()
-        .filter_map(|c| c.as_text().map(|t| t.text.clone()))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn structured(result: &CallToolResult) -> &Value {
-    result
-        .structured_content
-        .as_ref()
-        .expect("structuredContent present")
-}
 
 // -- the tracer bullet -------------------------------------------------------------
 
@@ -142,7 +25,7 @@ fn structured(result: &CallToolResult) -> &Value {
 #[test]
 fn mcp_client_creates_a_workspace_and_reads_status() {
     let daemon = common::daemon::spawn_daemon();
-    let mcp = Mcp::connect(&daemon.socket_path);
+    let mcp = Mcp::stdio(&daemon.socket_path);
 
     // A named client gets the typed surface, and the agent guide for it.
     let instructions = mcp.instructions().expect("server instructions");
@@ -204,26 +87,6 @@ fn app_tree(title: &str, button: &str) -> a11y::FakeNode {
     )
 }
 
-/// The first node with `role` in a `get_tree` payload.
-fn find_role<'a>(tree: &'a Value, role: &str) -> &'a Value {
-    fn walk<'b>(node: &'b Value, role: &str) -> Option<&'b Value> {
-        if node["role"] == role {
-            return Some(node);
-        }
-        node["children"]
-            .as_array()?
-            .iter()
-            .find_map(|child| walk(child, role))
-    }
-    tree["windows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|w| w.get("root"))
-        .find_map(|root| walk(root, role))
-        .unwrap_or_else(|| panic!("no {role} in {tree}"))
-}
-
 /// A workspace with one mapped 400x300 toplevel titled `title`, waited
 /// for over MCP. Returns the AT-SPI2 bus address, the Wayland client and
 /// its toplevel (keep both alive).
@@ -256,7 +119,7 @@ fn workspace_with_window(
 #[test]
 fn tree_click_capture_over_mcp() {
     let daemon = common::daemon::spawn_daemon();
-    let mcp = Mcp::connect(&daemon.socket_path);
+    let mcp = Mcp::stdio(&daemon.socket_path);
     let (a11y_addr, mut wl, _toplevel) = workspace_with_window(&mcp, "flow", "Flow", json!({}));
     let _peer = a11y::serve(&a11y_addr, &app_tree("Flow", "Submit"));
 
@@ -317,7 +180,7 @@ fn button_window(tree: &Value) -> u64 {
 #[test]
 fn capture_workspace_is_image_content() {
     let daemon = common::daemon::spawn_daemon();
-    let mcp = Mcp::connect(&daemon.socket_path);
+    let mcp = Mcp::stdio(&daemon.socket_path);
     let (_a11y, _wl, _toplevel) = workspace_with_window(&mcp, "shot", "Shot", json!({}));
     let capture = mcp.call(
         "capture_workspace",
@@ -345,7 +208,7 @@ fn capture_workspace_is_image_content() {
 #[test]
 fn stale_ref_is_a_tool_error_with_resnapshot_hint() {
     let daemon = common::daemon::spawn_daemon();
-    let mcp = Mcp::connect(&daemon.socket_path);
+    let mcp = Mcp::stdio(&daemon.socket_path);
     let (a11y_addr, _wl, _toplevel) = workspace_with_window(&mcp, "stale", "Stale", json!({}));
     let peer = a11y::serve(&a11y_addr, &app_tree("Stale", "OK"));
 
@@ -373,7 +236,7 @@ fn stale_ref_is_a_tool_error_with_resnapshot_hint() {
 #[test]
 fn read_only_is_a_tool_error_listing_what_is_allowed() {
     let daemon = common::daemon::spawn_daemon();
-    let mcp = Mcp::connect(&daemon.socket_path);
+    let mcp = Mcp::stdio(&daemon.socket_path);
     mcp.call(
         "workspace_create",
         json!({"workspace": "ro", "readOnly": true}),
@@ -401,7 +264,7 @@ fn read_only_is_a_tool_error_listing_what_is_allowed() {
 #[test]
 fn password_text_stays_redacted_over_mcp() {
     let daemon = common::daemon::spawn_daemon();
-    let mcp = Mcp::connect(&daemon.socket_path);
+    let mcp = Mcp::stdio(&daemon.socket_path);
     let (a11y_addr, _wl, _toplevel) = workspace_with_window(&mcp, "pw", "Login", json!({}));
     let secret = "hunter2-correct-horse";
     let app = a11y::FakeNode::new("fake-app", "application").child(
@@ -441,7 +304,7 @@ fn password_text_stays_redacted_over_mcp() {
 #[test]
 fn tools_list_is_every_verb_once_with_strict_schemas() {
     let daemon = common::daemon::spawn_daemon();
-    let mcp = Mcp::connect(&daemon.socket_path);
+    let mcp = Mcp::stdio(&daemon.socket_path);
     let tools = mcp.tools();
 
     let names: Vec<String> = tools.iter().map(|t| t.name.to_string()).collect();
@@ -496,7 +359,7 @@ fn tools_list_is_every_verb_once_with_strict_schemas() {
 #[test]
 fn daemon_errors_are_tool_errors_and_unknown_tools_are_protocol_errors() {
     let daemon = common::daemon::spawn_daemon();
-    let mcp = Mcp::connect(&daemon.socket_path);
+    let mcp = Mcp::stdio(&daemon.socket_path);
 
     let result = mcp
         .try_call("list_windows", json!({"workspace": "nope"}))
@@ -531,13 +394,14 @@ fn mcp_autostarts_on_default_socket_and_honors_no_autostart() {
     std::fs::create_dir_all(&runtime_dir).unwrap();
     let state_dir = dir.path().join("state");
 
-    let mcp = Mcp::spawn(
-        &[],
-        &[
+    let mcp = Mcp::connect(Transport::Stdio {
+        args: &[],
+        mcp_args: &[],
+        env: &[
             ("XDG_RUNTIME_DIR", &runtime_dir),
             ("SCRY_STATE_DIR", &state_dir),
         ],
-    );
+    });
     let status = mcp.call("status", json!({}));
     let daemon = &structured(&status)["daemon"];
     let socket_path = runtime_dir.join("scry/control.sock");
@@ -554,14 +418,15 @@ fn mcp_autostarts_on_default_socket_and_honors_no_autostart() {
 
     // Explicit dead socket + --no-autostart: nothing is spawned.
     let dead = dir.path().join("dead.sock");
-    let mcp = Mcp::spawn(
-        &[
+    let mcp = Mcp::connect(Transport::Stdio {
+        args: &[
             "--socket".into(),
             dead.clone().into(),
             "--no-autostart".into(),
         ],
-        &[("SCRY_STATE_DIR", &state_dir)],
-    );
+        mcp_args: &[],
+        env: &[("SCRY_STATE_DIR", &state_dir)],
+    });
     let result = mcp.try_call("status", json!({})).expect("tool result");
     assert_eq!(result.is_error, Some(true));
     let message = text(&result);
@@ -582,11 +447,11 @@ fn tool_names(mcp: &Mcp) -> HashSet<String> {
 
 /// A client on `socket` with `scry mcp --tools <tools>`.
 fn with_tools(socket: &Path, tools: &str) -> Mcp {
-    Mcp::spawn_with(
-        &["--socket".into(), socket.into()],
-        &["--tools", tools],
-        &[],
-    )
+    Mcp::connect(Transport::Stdio {
+        args: &["--socket".into(), socket.into()],
+        mcp_args: &["--tools", tools],
+        env: &[],
+    })
 }
 
 /// `--tools compact` (or `SCRY_MCP_TOOLS`) serves exactly the three compact
@@ -604,10 +469,11 @@ fn tools_flag_selects_the_surface() {
     );
     drop(mcp);
 
-    let mcp = Mcp::spawn(
-        &["--socket".into(), daemon.socket_path.clone().into()],
-        &[("SCRY_MCP_TOOLS", Path::new("compact"))],
-    );
+    let mcp = Mcp::connect(Transport::Stdio {
+        args: &["--socket".into(), daemon.socket_path.clone().into()],
+        mcp_args: &[],
+        env: &[("SCRY_MCP_TOOLS", Path::new("compact"))],
+    });
     assert_eq!(tool_names(&mcp), compact);
     drop(mcp);
 
