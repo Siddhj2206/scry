@@ -214,6 +214,8 @@ pub(crate) enum Command {
     /// marks) allocate through this command so their seqs interleave
     /// correctly with compositor events and command replies.
     BumpSeq { reply: Sender<Outcome<()>> },
+    /// Report the seq of the most recently emitted event.
+    LastEventSeq { reply: Sender<Outcome<Seq>> },
 }
 
 /// The in-process handle used to drive and observe a running [`crate::Compositor`].
@@ -593,6 +595,19 @@ impl CompositorHandle {
     /// stable boundary for `get_changes_since`/`wait_for_commit` queries.
     pub fn bump_seq(&self) -> Result<Reply<()>> {
         self.request(|reply| Command::BumpSeq { reply })
+    }
+
+    /// The seq of the most recent [`CompositorEvent`] emitted to
+    /// subscribers (`0` before any), in `reply.value`.
+    ///
+    /// Every event up to this seq is already queued on each subscriber's
+    /// channel when the reply arrives, so a subscriber that has drained
+    /// through it has observed everything the compositor did before this
+    /// call — a read-your-writes fence for event consumers.
+    ///
+    /// [`CompositorEvent`]: crate::CompositorEvent
+    pub fn last_event_seq(&self) -> Result<Reply<Seq>> {
+        self.request(|reply| Command::LastEventSeq { reply })
     }
 
     /// Shuts the compositor down: the event loop stops, all clients are

@@ -30,8 +30,11 @@ use crate::{
     Compositor, CompositorEvent, CompositorHandle, Seq, WindowId,
     compositor::{JoinOutcome, join_bounded},
     daemon::{
+        a11y,
+        bus::BusManager,
         changelog::{ChangeLog, Mark},
         now_ms,
+        portal::PortalManager,
         process::{ProcessInfo, ProcessRegistry, SpawnSpec},
         protocol::{ErrorResponse, code},
     },
@@ -150,11 +153,24 @@ pub struct Workspace {
     mark_guard: tokio::sync::Mutex<()>,
     /// Broadcast of every compositor event, for event-driven verbs.
     events: broadcast::Sender<CompositorEvent>,
+    /// Seq of the last event the pump fully published (recent ring,
+    /// change log, broadcast) — the watermark behind [`Self::sync_events`].
+    pumped: tokio::sync::watch::Receiver<Seq>,
     /// Bounded ring of the most recent events, for `wait_for_commit`'s
     /// "already happened" check. Shared with the event-pump thread.
     recent: Arc<Mutex<VecDeque<CompositorEvent>>>,
     /// Managed children spawned by `spawn_app`, tracked until teardown.
     processes: ProcessRegistry,
+    /// The workspace's private D-Bus session bus, AT-SPI2 bus and
+    /// `at-spi2-registryd` — launched at creation, torn down with it.
+    buses: BusManager,
+    /// Bounded ring of `get_tree` snapshots — the state behind M3.4's
+    /// staleness-checked refs and M3.5's `tree_diff`/`tree_find`.
+    tree_snapshots: Mutex<a11y::SnapshotStore>,
+    /// The scripted XDG Desktop Portal stub on the session bus —
+    /// `org.freedesktop.portal.Desktop`, plus the control verbs'
+    /// scripting/history state.
+    portal: PortalManager,
     /// Bounded seq-indexed event log plus named marks — the state behind
     /// `get_changes_since`, `mark_set` and `mark_list`. Shared with the
     /// event-pump thread.
@@ -202,6 +218,9 @@ impl Workspace {
         let last_active_ms = Arc::new(AtomicU64::new(now_ms()));
         let recent = Arc::new(Mutex::new(VecDeque::new()));
         let change_log = Arc::new(Mutex::new(ChangeLog::new(change_log_capacity)));
+        // The pump owns the only sender: once it exits, `sync_events`
+        // waiters see the channel close instead of hanging.
+        let (pumped_tx, pumped) = tokio::sync::watch::channel(0);
         let pump = {
             let events = events.clone();
             let seq = seq.clone();
@@ -228,7 +247,12 @@ impl Workspace {
                             .record(&event);
                         // No subscribers yet is fine — broadcast for verbs
                         // that need it (wait_*, get_changes_since).
+                        let event_seq = event.seq();
                         let _ = events.send(event);
+                        // Published last: once `pumped` reaches a seq, that
+                        // event is in `recent`, the change log and the
+                        // broadcast.
+                        pumped_tx.send_replace(event_seq);
                     }
                 })
                 .map_err(|err| {
@@ -236,18 +260,39 @@ impl Workspace {
                 })?
         };
 
+        // The private buses launch alongside the compositor, binding
+        // sockets inside the same runtime dir. Blocking-friendly: socket
+        // binds, process spawns and a bounded readiness wait.
+        let buses = {
+            let runtime_dir = handle.runtime_dir().to_owned();
+            tokio::task::spawn_blocking(move || BusManager::start(runtime_dir))
+                .await
+                .map_err(|err| {
+                    ErrorResponse::new(code::INTERNAL, format!("bus task failed: {err}"))
+                })?
+        };
+
+        // With the session bus up, serve the scripted XDG Desktop
+        // Portal stub on it; a missing bus or failed claim degrades
+        // into the portal report, never the workspace.
+        let portal = PortalManager::start(&buses).await;
+
         let workspace = Self {
             meta_path: state_dir.join("workspaces").join(format!("{id}.json")),
             id,
             options,
             handle,
+            buses,
+            portal,
             compositor: Mutex::new(Some(compositor)),
             pump: Mutex::new(Some(pump)),
             closing: CancellationToken::new(),
             mark_guard: tokio::sync::Mutex::new(()),
             events,
             recent,
+            pumped,
             processes: ProcessRegistry::new(),
+            tree_snapshots: Mutex::new(a11y::SnapshotStore::default()),
             change_log,
             seq,
             last_event_ms,
@@ -299,6 +344,20 @@ impl Workspace {
     /// only, unlike [`Self::touch`], which also counts commands.
     pub fn last_event_ms(&self) -> u64 {
         self.last_event_ms.load(Ordering::Relaxed)
+    }
+
+    /// Waits until the event pump has published every event the
+    /// compositor emitted before this call — read-your-writes for the
+    /// recent-event ring. Without it, a client that committed and
+    /// round-tripped can race the pump thread and see a stale "latest
+    /// commit" (the pump lags under load).
+    pub async fn sync_events(&self) -> Result<(), ErrorResponse> {
+        let target = self.call(|handle| handle.last_event_seq()).await?.value;
+        let mut pumped = self.pumped.clone();
+        // A closed channel means the pump (and compositor) are gone:
+        // nothing more will arrive, so there is nothing to wait for.
+        let _ = pumped.wait_for(|&seq| seq >= target).await;
+        Ok(())
     }
 
     /// The highest `seq` of a retained commit newer than `after_seq` (and
@@ -361,9 +420,12 @@ impl Workspace {
         if self.closing.is_cancelled() {
             return Err(closing());
         }
-        let info =
-            self.processes
-                .spawn(spec, self.handle.runtime_dir(), self.handle.socket_name())?;
+        let info = self.processes.spawn(
+            spec,
+            self.handle.runtime_dir(),
+            self.handle.socket_name(),
+            &self.buses.spawn_env(),
+        )?;
         if self.closing.is_cancelled() {
             // Teardown raced the spawn: make sure nothing escapes.
             self.processes.terminate_all();
@@ -379,6 +441,54 @@ impl Workspace {
     /// process detail behind `workspace_list` and `status`.
     pub fn process_snapshot(&self) -> Vec<ProcessInfo> {
         self.processes.snapshot()
+    }
+
+    /// Per-endpoint health of the workspace's private session D-Bus and
+    /// AT-SPI2 buses — the `bus` section of `workspace_list` and `status`.
+    pub fn bus_report(&self) -> Value {
+        self.buses.report()
+    }
+
+    /// The workspace's live AT-SPI2 bus address, when its a11y bus is
+    /// running — the address `get_tree` connects through.
+    pub fn a11y_address(&self) -> Option<String> {
+        self.buses.a11y_address()
+    }
+
+    /// Records `windows` as the workspace's next `get_tree` snapshot and
+    /// returns it with its assigned `snapshot_id`.
+    pub fn record_tree_snapshot(&self, windows: Vec<a11y::FusedWindow>) -> a11y::TreeSnapshot {
+        self.tree_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(windows)
+    }
+
+    /// A retained `get_tree` snapshot by id — M3.4's staleness checks and
+    /// M3.5's `tree_diff` resolve prior snapshots through this.
+    pub fn tree_snapshot(&self, id: u64) -> Option<a11y::TreeSnapshot> {
+        self.tree_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
+    }
+
+    /// The newest retained `get_tree` snapshot — where `get_tree`'s
+    /// `root_ref`, `click_node` and `node_action` resolve refs when the
+    /// caller names no `snapshot`.
+    pub fn latest_tree_snapshot(&self) -> Option<a11y::TreeSnapshot> {
+        self.tree_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .latest()
+            .cloned()
+    }
+
+    /// The workspace's scripted portal stub — scripting queue, invocation
+    /// history and health (`portal_*` verbs, `status`).
+    pub fn portal(&self) -> &PortalManager {
+        &self.portal
     }
 
     /// Attaches a named mark to the workspace's seq timeline (`mark_set`).
@@ -456,6 +566,8 @@ impl Workspace {
             "last_active_ms": self.last_active_ms.load(Ordering::Relaxed),
             "processes": self.processes.snapshot(),
             "active_waits": self.active_waits(),
+            "bus": self.buses.report(),
+            "portal": self.portal.report(),
         })
     }
 
@@ -508,8 +620,11 @@ impl Workspace {
         self.closing.cancel();
         // Children die first (SIGTERM, then bounded SIGKILL) while their
         // Wayland connection still works, so well-behaved apps can exit
-        // cleanly.
+        // cleanly. The private bus daemons go down right after — before
+        // the compositor's runtime dir (and their sockets) are removed.
         self.processes.terminate_all();
+        self.portal.stop();
+        self.buses.terminate_all();
         let compositor = self
             .compositor
             .lock()

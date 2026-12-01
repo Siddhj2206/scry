@@ -194,6 +194,8 @@ pub(crate) struct ScryState {
     damage_log: std::collections::VecDeque<DamageEntry>,
     /// Monotonic event/ack sequence counter.
     pub(crate) seq: Seq,
+    /// Seq of the most recently emitted event (`0` before any).
+    last_event_seq: Seq,
     next_window_id: u64,
     next_surface_id: u64,
     /// What each seat selection currently offers (see [`crate::clipboard`]).
@@ -274,6 +276,7 @@ impl ScryState {
             mapped_popups: Vec::new(),
             damage_log: std::collections::VecDeque::new(),
             seq: 0,
+            last_event_seq: 0,
             next_window_id: 1,
             next_surface_id: 1,
             selection_offers: SelectionOffers::default(),
@@ -310,6 +313,7 @@ impl ScryState {
     /// Assigns the next sequence number to `event` and broadcasts it.
     pub(crate) fn emit(&mut self, event: impl FnOnce(Seq) -> CompositorEvent) {
         self.seq += 1;
+        self.last_event_seq = self.seq;
         let event = event(self.seq);
         self.subscribers.retain(|tx| tx.send(event.clone()).is_ok());
     }
@@ -982,6 +986,12 @@ impl ScryState {
                 // A pure seq reservation: the mutating reply allocates a
                 // fresh point so daemon-side marks share this timeline.
                 self.send_mutating_reply(&reply, Ok(()));
+            }
+            Command::LastEventSeq { reply } => {
+                let _ = reply.send(Ok(Reply {
+                    seq: self.seq,
+                    value: self.last_event_seq,
+                }));
             }
         }
         // Commands may have produced protocol traffic (configures, closes).

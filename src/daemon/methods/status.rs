@@ -2,11 +2,13 @@
 //! is unhealthy, and what to do next.
 //!
 //! The report aggregates daemon metadata (uptime, socket, state dir),
-//! per-workspace compositor liveness, outputs, mapped windows and spawned
-//! process health into structured fields plus a human-readable `running`
-//! narrative, an `unhealthy` findings list and concrete `next_steps`.
+//! per-workspace compositor liveness, outputs, mapped windows, private bus
+//! health (with the AT-SPI2 registered-app count), portal activity and
+//! spawned process health into structured fields plus a human-readable
+//! `running` narrative, an `unhealthy` findings list and concrete
+//! `next_steps`.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -15,6 +17,7 @@ use crate::{
     Reply,
     daemon::{
         DaemonContext,
+        a11y::{self, BusReport},
         protocol::ErrorResponse,
         registry::Workspace,
         router::{MethodDef, Scope},
@@ -28,6 +31,10 @@ pub const STATUS: MethodDef = MethodDef {
     scope: Scope::Daemon,
     run: |call| Box::pin(status(call.ctx, call.params)),
 };
+
+/// Bound on the per-workspace AT-SPI2 registry query: a wedged registry
+/// must not stall the diagnostic verb.
+const A11Y_QUERY_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Deserialize)]
 struct StatusParams {
@@ -132,6 +139,80 @@ async fn workspace_entry(
         unhealthy.push(format!("workspace {id:?}: compositor is no longer running"));
         next_steps.push(format!(
             "close workspace {id:?} and recreate it; its compositor has exited"
+        ));
+    }
+
+    // Private bus health: apps spawned into the workspace depend on the
+    // session D-Bus and the AT-SPI2 accessibility bus, so a down bus is
+    // always an actionable finding.
+    let bus = &entry["bus"];
+    for (key, label) in [("session", "session D-Bus"), ("at_spi", "AT-SPI2 bus")] {
+        match bus[key]["state"].as_str() {
+            Some("running") => {}
+            Some("degraded") => {
+                healthy = false;
+                unhealthy.push(format!(
+                    "workspace {id:?}: private {label} is degraded \
+                     (process exited or socket missing)"
+                ));
+                next_steps.push(format!(
+                    "close workspace {id:?} and recreate it to restart its private {label}"
+                ));
+            }
+            _ => {
+                healthy = false;
+                let reason = bus[key]["error"]
+                    .as_str()
+                    .unwrap_or("the bus was never launched");
+                unhealthy.push(format!(
+                    "workspace {id:?}: private {label} is stopped ({reason})"
+                ));
+                if key == "session" {
+                    next_steps.push(format!(
+                        "install a D-Bus broker (the dbus or dbus-broker package) and recreate \
+                         workspace {id:?}"
+                    ));
+                } else {
+                    next_steps.push(format!(
+                        "install at-spi2-core / a D-Bus broker and recreate workspace {id:?}"
+                    ));
+                }
+            }
+        }
+    }
+
+    // How many applications the AT-SPI2 registry knows about: zero with
+    // apps running usually means they were not started with the
+    // workspace's `AT_SPI_BUS_ADDRESS`. A failed query is reported but
+    // not a finding by itself — the registry's process health above
+    // already covers a dead registry.
+    match a11y::bus_report(ws.a11y_address(), A11Y_QUERY_TIMEOUT).await {
+        BusReport::Connected { registered_apps } => {
+            entry["bus"]["at_spi"]["registered_apps"] = json!(registered_apps);
+        }
+        BusReport::Unavailable { reason: message } | BusReport::Error { message } => {
+            entry["bus"]["at_spi"]["registered_apps"] = Value::Null;
+            entry["bus"]["at_spi"]["registered_apps_error"] = json!(message);
+        }
+    }
+    let bus = &entry["bus"];
+
+    // Portal stub health: with the session bus up but no portal serving,
+    // apps triggering file dialogs or URI launches hit ServiceUnknown.
+    // (A down session bus already reports itself above.)
+    let portal = &entry["portal"];
+    if portal["state"].as_str() != Some("running")
+        && bus["session"]["state"].as_str() == Some("running")
+    {
+        healthy = false;
+        let reason = portal["error"]
+            .as_str()
+            .unwrap_or("the portal stub is not serving");
+        unhealthy.push(format!(
+            "workspace {id:?}: XDG portal stub is not running ({reason})"
+        ));
+        next_steps.push(format!(
+            "close workspace {id:?} and recreate it to restart its portal stub"
         ));
     }
 

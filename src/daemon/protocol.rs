@@ -50,6 +50,17 @@ pub mod code {
     pub const COMPOSITOR: i64 = -32008;
     /// Spawning or managing a workspace process failed.
     pub const PROCESS: i64 = -32009;
+    /// A `get_tree` ref's live node no longer matches it: the node is
+    /// gone or its role or exact name changed. The caller must take a
+    /// fresh `get_tree` snapshot. (An evicted *snapshot* is
+    /// [`SNAPSHOT_EVICTED`] instead.)
+    pub const STALE_REF: i64 = -32010;
+    /// A referenced snapshot — a ref's `snapshot`, a `root_ref`'s
+    /// `snapshot` or a `tree_diff` `from_snapshot` — is unknown to the
+    /// workspace or has been evicted from its bounded snapshot history,
+    /// or no snapshot exists yet. The caller must capture a fresh
+    /// `get_tree` snapshot.
+    pub const SNAPSHOT_EVICTED: i64 = -32011;
 }
 
 /// A decoded JSON-RPC request.
