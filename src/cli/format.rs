@@ -459,6 +459,21 @@ fn portal_response_name(code: u64) -> String {
     }
 }
 
+/// `Interface.Method` for a portal invocation record, with the
+/// `org.freedesktop.portal.` prefix dropped.
+fn portal_call_name(e: &Value) -> String {
+    format!(
+        "{}.{}",
+        e["interface"]
+            .as_str()
+            .unwrap_or("?")
+            .rsplit('.')
+            .next()
+            .unwrap_or("?"),
+        e["method"].as_str().unwrap_or("?"),
+    )
+}
+
 /// Human rendering of `portal_history`: one line per invocation.
 fn format_portal_history(r: &Value) -> String {
     let invocations = r["invocations"].as_array();
@@ -472,14 +487,8 @@ fn format_portal_history(r: &Value) -> String {
         .iter()
         .map(|e| {
             let mut line = format!(
-                "{}.{} caller={} response={} ({})",
-                e["interface"]
-                    .as_str()
-                    .unwrap_or("?")
-                    .rsplit('.')
-                    .next()
-                    .unwrap_or("?"),
-                e["method"].as_str().unwrap_or("?"),
+                "{} caller={} response={} ({})",
+                portal_call_name(e),
                 e["caller"].as_str().unwrap_or("?"),
                 portal_response_name(e["response"].as_u64().unwrap_or(9)),
                 if e["scripted"].as_bool().unwrap_or(false) {
@@ -729,14 +738,49 @@ fn format_tree_node(node: &Value, depth: usize, out: &mut String) {
     }
 }
 
+/// The `status` portal-activity line for one workspace: call counts and
+/// the most recent invocations with their responses (empty when the
+/// portal has not been called).
+fn format_status_portal(portal: &Value) -> String {
+    let calls = portal["calls"].as_u64().unwrap_or(0);
+    if calls == 0 {
+        return String::new();
+    }
+    let recent = portal["recent"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .map(|e| {
+                    format!(
+                        "{} -> {}",
+                        portal_call_name(e),
+                        portal_response_name(e["response"].as_u64().unwrap_or(9))
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    format!(
+        "\n    portal: {calls} call{} ({} scripted); recent: {recent}",
+        if calls == 1 { "" } else { "s" },
+        portal["scripted"].as_u64().unwrap_or(0),
+    )
+}
+
 /// Human rendering of `status`: the narrative plus findings and next steps.
 fn format_status(r: &Value) -> String {
     let mut out = String::new();
     out.push_str(r["running"].as_str().unwrap_or("scry daemon"));
     if let Some(workspaces) = r["workspaces"].as_array() {
         for ws in workspaces {
+            let at_spi = &ws["bus"]["at_spi"];
+            let apps = match at_spi["registered_apps"].as_u64() {
+                Some(n) => format!(" ({n} app{})", if n == 1 { "" } else { "s" }),
+                None => String::new(),
+            };
             out.push_str(&format!(
-                "\n  {}: {} windows, compositor {}, bus session={} at_spi={}, portal={}, {}",
+                "\n  {}: {} windows, compositor {}, bus session={} at_spi={}{apps}, portal={}, {}",
                 ws["id"].as_str().unwrap_or("?"),
                 ws["window_count"],
                 ws["compositor_responsive"]
@@ -744,13 +788,14 @@ fn format_status(r: &Value) -> String {
                     .map(|ok| if ok { "responsive" } else { "UNRESPONSIVE" })
                     .unwrap_or("?"),
                 ws["bus"]["session"]["state"].as_str().unwrap_or("?"),
-                ws["bus"]["at_spi"]["state"].as_str().unwrap_or("?"),
+                at_spi["state"].as_str().unwrap_or("?"),
                 ws["portal"]["state"].as_str().unwrap_or("?"),
                 ws["healthy"]
                     .as_bool()
                     .map(|ok| if ok { "healthy" } else { "UNHEALTHY" })
                     .unwrap_or("?"),
             ));
+            out.push_str(&format_status_portal(&ws["portal"]));
         }
     }
     let findings = r["unhealthy"].as_array();

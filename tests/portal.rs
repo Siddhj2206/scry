@@ -539,6 +539,15 @@ fn status_surfaces_portal_health_and_activity() {
         "no recent portal activity in status: {portal}"
     );
     assert_eq!(report["healthy"], true, "status report: {report}");
+
+    // The human rendering narrates recent portal activity too.
+    let out = scry(&daemon.socket_path, &["status"]);
+    assert!(out.status.success());
+    let rendered = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        rendered.contains("FileChooser.OpenFile") && rendered.contains("cancel"),
+        "human status should show recent portal activity: {rendered}"
+    );
 }
 
 // -- CLI -----------------------------------------------------------------------
