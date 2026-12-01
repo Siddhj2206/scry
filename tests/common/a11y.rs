@@ -182,6 +182,9 @@ struct NodeState {
     value_text: Option<String>,
     /// How long `GetChildren` sleeps before answering (slow-peer tests).
     delay: Duration,
+    /// How long `GetRole` sleeps before answering — a peer that hangs
+    /// the live staleness re-check of `click_node`/`node_action`.
+    role_delay: Duration,
     children: Vec<(String, OwnedObjectPath)>,
     /// This node's path inside its parent, so `remove_node` can prune it
     /// from the parent's `GetChildren`.
@@ -325,6 +328,13 @@ impl FakePeer {
     /// `insert_child` at the end of the parent's child list.
     pub fn add_child(&self, parent_path: &str, node: FakeNode) -> String {
         self.insert_child(parent_path, usize::MAX, node)
+    }
+
+    /// Makes the node's `GetRole` sleep `delay` before answering: a hung
+    /// peer during a ref's live staleness re-check.
+    pub fn slow_role(&self, path: &str, delay: Duration) {
+        let node = self.node(path);
+        node.lock().unwrap().role_delay = delay;
     }
 
     /// Puts the peer in GTK4-on-Wayland mode: `CoordType::Screen`
@@ -509,6 +519,7 @@ fn serve_one(
             value: node.value,
             value_text: node.value_text.clone(),
             delay: Duration::from_millis(node.delay_ms),
+            role_delay: Duration::ZERO,
             children,
             parent_path: parent.map(str::to_string),
             interfaces,
@@ -658,6 +669,10 @@ impl FakeAccessible {
     }
 
     async fn get_role(&self) -> zbus::fdo::Result<u32> {
+        let delay = self.state.lock().unwrap().role_delay;
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
         let state = self.state.lock().unwrap();
         state.check_live()?;
         Ok(state.role)

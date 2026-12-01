@@ -12,6 +12,7 @@ mod common;
 
 use std::{
     path::PathBuf,
+    process::Command,
     time::{Duration, Instant},
 };
 
@@ -28,6 +29,8 @@ const STALE_REF: i64 = -32010;
 const SNAPSHOT_EVICTED: i64 = -32011;
 /// The standard JSON-RPC `INVALID_PARAMS` code (-32602).
 const INVALID_PARAMS: i64 = -32602;
+/// The `CANCELLED` application error code (-32007).
+const CANCELLED: i64 = -32007;
 /// The `READ_ONLY` application error code (-32003).
 const READ_ONLY: i64 = -32003;
 /// `BTN_LEFT` on the evdev wire.
@@ -511,6 +514,108 @@ fn evicted_or_missing_snapshot_is_snapshot_evicted() {
         let err = rpc.call_err(verb, json!({"workspace": "fresh", "ref": "e99"}));
         assert_eq!(err.code, INVALID_PARAMS, "{verb}: {err:?}");
     }
+}
+
+/// Death of a `client_pid` aborts an in-flight `click_node` or
+/// `node_action` with `CANCELLED` — a hung AT-SPI2 peer must not pin the
+/// request once its requester is gone.
+#[test]
+fn node_verbs_cancelled_when_client_pid_exits() {
+    let daemon = spawn_daemon();
+    let mut rpc = RpcClient::connect(&daemon.socket_path);
+    let (ws, socket) = create_workspace(&mut rpc, "pid-cancel", json!({}));
+    let mut client = TestClient::connect(&socket);
+    map_window(
+        &mut rpc,
+        "pid-cancel",
+        &mut client,
+        "org.scry.PidCancel",
+        "Pid Cancel",
+        400,
+        300,
+    );
+    let a11y_addr = ws["bus"]["at_spi"]["address"].as_str().unwrap();
+    let peer = a11y::serve(a11y_addr, &app_tree("Pid Cancel", "OK", &["click"]));
+    let tree = snapshot(&mut rpc, "pid-cancel");
+    let button = find_node(&tree, |n| n["role"] == "button").unwrap();
+    let button_ref = button["ref"].as_str().unwrap().to_string();
+    peer.slow_role(button["path"].as_str().unwrap(), Duration::from_secs(5));
+
+    for verb in ["click_node", "node_action"] {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("failed to spawn sleep");
+        let started = Instant::now();
+        rpc.send_request(
+            verb,
+            json!({"workspace": "pid-cancel", "ref": button_ref, "client_pid": child.id()}),
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        let frame = rpc.read_frame();
+        let error = &frame["error"];
+        assert_eq!(
+            error["code"], CANCELLED,
+            "{verb}: expected CANCELLED, got {frame}"
+        );
+        assert_eq!(
+            error["data"]["reason"], "client_pid_exited",
+            "{verb}: {frame}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{verb} was not cancelled promptly: {:?}",
+            started.elapsed()
+        );
+    }
+}
+
+/// Closing the workspace aborts an in-flight `node_action` with
+/// `CANCELLED` (`workspace_closed`) instead of leaving it waiting on a
+/// hung peer.
+#[test]
+fn node_action_cancelled_on_workspace_close() {
+    let daemon = spawn_daemon();
+    let mut rpc = RpcClient::connect(&daemon.socket_path);
+    let (ws, socket) = create_workspace(&mut rpc, "close-cancel", json!({}));
+    let mut client = TestClient::connect(&socket);
+    map_window(
+        &mut rpc,
+        "close-cancel",
+        &mut client,
+        "org.scry.CloseCancel",
+        "Close Cancel",
+        400,
+        300,
+    );
+    let a11y_addr = ws["bus"]["at_spi"]["address"].as_str().unwrap();
+    let peer = a11y::serve(a11y_addr, &app_tree("Close Cancel", "OK", &["click"]));
+    let tree = snapshot(&mut rpc, "close-cancel");
+    let button = find_node(&tree, |n| n["role"] == "button").unwrap();
+    let button_ref = button["ref"].as_str().unwrap().to_string();
+    peer.slow_role(button["path"].as_str().unwrap(), Duration::from_secs(5));
+
+    let started = Instant::now();
+    rpc.send_request(
+        "node_action",
+        json!({"workspace": "close-cancel", "ref": button_ref}),
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    let mut closer = RpcClient::connect(&daemon.socket_path);
+    closer.call("workspace_close", json!({"workspace": "close-cancel"}));
+
+    let frame = rpc.read_frame();
+    let error = &frame["error"];
+    assert_eq!(error["code"], CANCELLED, "expected CANCELLED, got {frame}");
+    assert_eq!(error["data"]["reason"], "workspace_closed", "{frame}");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "node_action was not cancelled promptly: {:?}",
+        started.elapsed()
+    );
 }
 
 /// Both verbs are mutating: `readOnly` workspaces reject them with
