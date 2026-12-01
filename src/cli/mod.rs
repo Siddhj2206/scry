@@ -9,6 +9,7 @@
 
 mod client;
 mod format;
+mod mcp;
 
 use std::{
     io::Write as _,
@@ -73,6 +74,9 @@ struct Cli {
 enum Commands {
     /// Run the scry daemon in the foreground.
     Daemon,
+    /// Serve the Control API as MCP tools over stdio (a stateless proxy
+    /// that auto-starts the daemon like any other command).
+    Mcp(mcp::McpArgs),
     /// Create, list and close workspaces.
     #[command(subcommand)]
     Workspace(WorkspaceCommands),
@@ -716,6 +720,7 @@ pub fn run() -> i32 {
     let cli = Cli::parse();
     match &cli.command {
         Commands::Daemon => run_daemon(&cli),
+        Commands::Mcp(args) => mcp::run(cli.daemon_target(), args),
         _ => run_verb(&cli),
     }
 }
@@ -820,16 +825,42 @@ fn run_verb(cli: &Cli) -> i32 {
     }
 }
 
+/// Where a client command finds its daemon, and whether it may start one.
+#[derive(Debug, Clone)]
+pub(crate) struct DaemonTarget {
+    /// The control socket.
+    pub socket: PathBuf,
+    /// The state directory an auto-started daemon uses.
+    pub state_dir: PathBuf,
+    /// Whether to auto-start a daemon when the socket is not listening.
+    pub autostart: bool,
+}
+
+impl Cli {
+    /// Resolves the daemon socket, state dir and auto-start rule.
+    ///
+    /// Auto-start is on by default for the default socket; an explicit
+    /// --socket (or `SCRY_SOCKET`) targets a private daemon and fails fast
+    /// instead. --autostart/--no-autostart override both.
+    fn daemon_target(&self) -> DaemonTarget {
+        DaemonTarget {
+            socket: self.socket.clone().unwrap_or_else(client::default_socket),
+            state_dir: self
+                .state_dir
+                .clone()
+                .unwrap_or_else(client::default_state_dir),
+            autostart: self.autostart || (!self.no_autostart && self.socket.is_none()),
+        }
+    }
+}
+
 /// Connects to the daemon, auto-starting it when allowed.
 fn connect(cli: &Cli, socket: &Path) -> Result<client::Client, i32> {
+    let target = cli.daemon_target();
     match client::Client::connect(socket) {
         Ok(rpc) => return Ok(rpc),
         Err(err) => {
-            // Auto-start is on by default for the default socket; an
-            // explicit --socket/--state-dir targets a private daemon and
-            // fails fast instead. --autostart/--no-autostart override both.
-            let autostart = cli.autostart || (!cli.no_autostart && cli.socket.is_none());
-            if !autostart {
+            if !target.autostart {
                 eprintln!(
                     "scry: cannot connect to daemon at {}: {err}",
                     socket.display()
@@ -839,10 +870,7 @@ fn connect(cli: &Cli, socket: &Path) -> Result<client::Client, i32> {
             }
         }
     }
-    let state_dir = cli
-        .state_dir
-        .clone()
-        .unwrap_or_else(client::default_state_dir);
+    let state_dir = target.state_dir;
     if let Err(msg) = client::autostart_daemon(socket, &state_dir) {
         eprintln!("scry: {msg}");
         return Err(EXIT_NO_DAEMON);
@@ -864,7 +892,7 @@ fn build_request(command: &Commands) -> Result<(Verb, Value, Outcome), String> {
     use Commands as C;
     let ws = |w: &String| json!({"workspace": w});
     Ok(match command {
-        C::Daemon => unreachable!("daemon is dispatched before run_verb"),
+        C::Daemon | C::Mcp(_) => unreachable!("daemon and mcp are dispatched before run_verb"),
         C::Workspace(WorkspaceCommands::Create(args)) => {
             let mut params = json!({
                 "id": args.id,
