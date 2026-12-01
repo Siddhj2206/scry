@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::daemon::{
+    catalog::ToolMeta,
     portal::{RESPONSE_ACCEPT, RESPONSE_CANCEL, RESPONSE_CLOSE},
     protocol::ErrorResponse,
     registry::Workspace,
@@ -27,6 +28,19 @@ pub const SCRIPT_SET: MethodDef = MethodDef {
             script_set(ws, call.params).await
         })
     },
+    mcp: ToolMeta::new(
+        "Queue the response the next portal dialog gets. Script this before triggering a file chooser or URI open.",
+    )
+    .params(
+        || {
+            json!({
+                "interface": {"type": "string", "enum": ["filechooser", "openuri"], "description": "Portal to script."},
+                "response": {"type": "string", "enum": ["accept", "cancel", "close"], "description": "Response to emit (default accept)."},
+                "uris": {"type": "array", "items": {"type": "string"}, "description": "file:// URIs to return on accept."}
+            })
+        },
+        &["interface"],
+    ),
 };
 
 /// `portal_script_clear` — drain queued scripts, for one interface or
@@ -42,6 +56,18 @@ pub const SCRIPT_CLEAR: MethodDef = MethodDef {
             script_clear(ws, call.params).await
         })
     },
+    mcp: ToolMeta::new(
+        "Drop queued portal scripts, for all interfaces or one.",
+    )
+    .params(
+        || {
+            json!({
+                "interface": {"type": "string", "enum": ["filechooser", "openuri"], "description": "Only this portal's queue."}
+            })
+        },
+        &[],
+    )
+    .destructive(),
 };
 
 /// `portal_history` — the recorded portal invocations (read-only; safe
@@ -57,6 +83,14 @@ pub const HISTORY: MethodDef = MethodDef {
             history(ws, call.params).await
         })
     },
+    mcp: ToolMeta::new("List recorded portal invocations and the responses they got.").params(
+        || {
+            json!({
+                "limit": {"type": "integer", "minimum": 1, "description": "Only the newest N."}
+            })
+        },
+        &[],
+    ),
 };
 
 /// A scripted response code: a name (`"accept"`, `"cancel"`, `"close"`)

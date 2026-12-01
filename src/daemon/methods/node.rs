@@ -22,6 +22,7 @@ use crate::{
     Rect, WindowInfo,
     daemon::{
         a11y::{self, LiveNode, StaleRef},
+        catalog::ToolMeta,
         methods::{
             a11y_common::{ResolvedRef, resolve_ref, with_cancel_and_deadline},
             input::{button_label, button_param},
@@ -51,6 +52,21 @@ pub const CLICK_NODE: MethodDef = MethodDef {
             click_node(ws, call).await
         })
     },
+    mcp: ToolMeta::new(
+        "Click the center of an accessibility node by ref. Fails with STALE_REF if the node changed since the snapshot.",
+    )
+    .params(
+        || {
+            json!({
+                "ref": {"type": "string", "description": "The eN ref from get_tree or tree_find."},
+                "snapshot": {"type": "integer", "minimum": 0, "description": "Snapshot the ref belongs to (default: the latest)."},
+                "deadline_ms": {"type": "integer", "minimum": 1, "description": "Bound on verification plus action in milliseconds."},
+                "button": {"type": "string", "enum": ["left", "right", "middle", "side", "extra", "forward", "back", "task"], "description": "Pointer button (default left)."},
+                "count": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Number of clicks (default 1)."}
+            })
+        },
+        &["ref"],
+    ),
 };
 
 /// `node_action` — staleness-checked `org.a11y.atspi.Action` invocation
@@ -67,6 +83,20 @@ pub const NODE_ACTION: MethodDef = MethodDef {
             node_action(ws, call).await
         })
     },
+    mcp: ToolMeta::new(
+        "Invoke an AT-SPI2 action (default: the primary one) on an accessibility node by ref.",
+    )
+    .params(
+        || {
+            json!({
+                "ref": {"type": "string", "description": "The eN ref from get_tree or tree_find."},
+                "snapshot": {"type": "integer", "minimum": 0, "description": "Snapshot the ref belongs to (default: the latest)."},
+                "deadline_ms": {"type": "integer", "minimum": 1, "description": "Bound on verification plus action in milliseconds."},
+                "action": {"type": "string", "description": "Action name (default: the first action the node offers)."}
+            })
+        },
+        &["ref"],
+    ),
 };
 
 // -- parameter plumbing ---------------------------------------------------------

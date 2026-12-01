@@ -26,6 +26,7 @@ use serde_json::{Map, Value, json};
 use crate::daemon::{
     a11y,
     canon::{self, FindQuery},
+    catalog::ToolMeta,
     methods::a11y_common::{
         capture_limits, limits_json, observe_capture, snapshot_evicted_error, window_filter,
     },
@@ -48,6 +49,26 @@ pub const TREE_FIND: MethodDef = MethodDef {
             tree_find(ws, call).await
         })
     },
+    mcp: ToolMeta::new(
+        "Search the accessibility tree by role, name, text or state and return matching nodes with refs and context.",
+    )
+    .params(
+        || {
+            json!({
+                "role": {"type": "string", "description": "Role, e.g. button."},
+                "name": {"type": "string", "description": "Accessible name."},
+                "text": {"type": "string", "description": "Text content."},
+                "match": {"type": "string", "enum": ["substring", "exact"], "description": "How name and text match (default substring)."},
+                "state": {"type": "array", "items": {"type": "string"}, "description": "States that must all be set, e.g. [focused]."},
+                "context": {"type": "integer", "minimum": 0, "description": "Lines of context around each match (default 2)."},
+                "window": {"type": "integer", "minimum": 0, "description": "Only this window."},
+                "max_depth": {"type": "integer", "minimum": 1, "description": "Deepest tree level to include."},
+                "max_nodes": {"type": "integer", "minimum": 1, "description": "Most nodes to include before truncating."},
+                "deadline_ms": {"type": "integer", "minimum": 1, "description": "Bound on the AT-SPI2 walk in milliseconds."}
+            })
+        },
+        &[],
+    ),
 };
 
 /// `tree_diff` — LCS diff of a retained baseline snapshot against the
@@ -64,6 +85,20 @@ pub const TREE_DIFF: MethodDef = MethodDef {
             tree_diff(ws, call).await
         })
     },
+    mcp: ToolMeta::new(
+        "Diff an earlier tree snapshot against the live accessibility tree.",
+    )
+    .params(
+        || {
+            json!({
+                "from_snapshot": {"type": "integer", "minimum": 0, "description": "Baseline snapshot (default: the latest)."},
+                "max_depth": {"type": "integer", "minimum": 1, "description": "Deepest tree level to include."},
+                "max_nodes": {"type": "integer", "minimum": 1, "description": "Most nodes to include before truncating."},
+                "deadline_ms": {"type": "integer", "minimum": 1, "description": "Bound on the AT-SPI2 walk in milliseconds."}
+            })
+        },
+        &[],
+    ),
 };
 
 /// Default `tree_find` context: canonical lines before/after each match.

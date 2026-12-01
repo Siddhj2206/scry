@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use crate::{
     Error, Reply, SelectionKind, WindowId, WindowInfo,
     daemon::{
+        catalog::ToolMeta,
         protocol::ErrorResponse,
         registry::Workspace,
         router::{MethodDef, Scope},
@@ -36,6 +37,21 @@ pub const CLICK: MethodDef = MethodDef {
             click(ws, call.params).await
         })
     },
+    mcp: ToolMeta::new(
+        "Move the pointer to a point and click. Prefer click_node with a ref from get_tree.",
+    )
+    .params(
+        || {
+            json!({
+                "x": {"type": "number", "description": "X coordinate (window-local when window is given, else global)."},
+                "y": {"type": "number", "description": "Y coordinate (window-local when window is given, else global)."},
+                "window": {"type": "integer", "minimum": 0, "description": "Window id from list_windows or wait_for_window."},
+                "button": {"type": "string", "enum": ["left", "right", "middle", "side", "extra", "forward", "back", "task"], "description": "Pointer button (default left)."},
+                "count": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Number of clicks (default 1)."}
+            })
+        },
+        &["x", "y"],
+    ),
 };
 
 /// `drag` — press, sweep through interpolated motions, release (mutating).
@@ -50,6 +66,20 @@ pub const DRAG: MethodDef = MethodDef {
             drag(ws, call.params).await
         })
     },
+    mcp: ToolMeta::new(
+        "Press a button at one point, move through interpolated motions to another, and release.",
+    )
+    .params(
+        || {
+            json!({
+                "from": {"type": "object", "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "window": {"type": "integer", "minimum": 0}}, "required": ["x", "y"], "additionalProperties": false, "description": "Start point; window-local when window is given."},
+                "to": {"type": "object", "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "window": {"type": "integer", "minimum": 0}}, "required": ["x", "y"], "additionalProperties": false, "description": "End point; window-local when window is given."},
+                "button": {"type": "string", "enum": ["left", "right", "middle", "side", "extra", "forward", "back", "task"], "description": "Pointer button (default left)."},
+                "steps": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Motion events between press and release (default 8)."}
+            })
+        },
+        &["from", "to"],
+    ),
 };
 
 /// `type_text` — inject UTF-8 text, optionally focusing a window first
@@ -65,6 +95,18 @@ pub const TYPE_TEXT: MethodDef = MethodDef {
             type_text(ws, call.params).await
         })
     },
+    mcp: ToolMeta::new(
+        "Type UTF-8 text through the virtual keyboard, optionally focusing a window first.",
+    )
+    .params(
+        || {
+            json!({
+                "text": {"type": "string", "description": "Text to type."},
+                "window": {"type": "integer", "minimum": 0, "description": "Window id from list_windows or wait_for_window."}
+            })
+        },
+        &["text"],
+    ),
 };
 
 /// `key_combo` — tap a key while holding modifiers, optionally focusing a
@@ -80,6 +122,19 @@ pub const KEY_COMBO: MethodDef = MethodDef {
             key_combo(ws, call.params).await
         })
     },
+    mcp: ToolMeta::new(
+        "Tap a key while holding modifiers, e.g. key Return, or key s with modifiers [ctrl].",
+    )
+    .params(
+        || {
+            json!({
+                "key": {"type": "string", "description": "XKB key name, e.g. Return, Tab, a."},
+                "modifiers": {"type": "array", "items": {"type": "string"}, "description": "Modifiers to hold: ctrl, shift, alt, super."},
+                "window": {"type": "integer", "minimum": 0, "description": "Window id from list_windows or wait_for_window."}
+            })
+        },
+        &["key"],
+    ),
 };
 
 /// `clipboard_get` — read a selection's payload (observation verb).
@@ -94,6 +149,18 @@ pub const CLIPBOARD_GET: MethodDef = MethodDef {
             clipboard_get(ws, call.params).await
         })
     },
+    mcp: ToolMeta::new(
+        "Read the workspace clipboard or primary selection (base64 data plus offered MIME types).",
+    )
+    .params(
+        || {
+            json!({
+                "selection": {"type": "string", "enum": ["clipboard", "primary"], "description": "Which selection (default clipboard)."},
+                "mime": {"type": "string", "description": "MIME type to read (default: the first offered)."}
+            })
+        },
+        &[],
+    ),
 };
 
 /// `clipboard_set` — install a compositor-provided selection (mutating).
@@ -108,6 +175,21 @@ pub const CLIPBOARD_SET: MethodDef = MethodDef {
             clipboard_set(ws, call.params).await
         })
     },
+    mcp: ToolMeta::new(
+        "Set the workspace clipboard or primary selection to text or base64 data.",
+    )
+    .params(
+        || {
+            json!({
+                "selection": {"type": "string", "enum": ["clipboard", "primary"], "description": "Which selection (default clipboard)."},
+                "mime": {"type": "string", "description": "MIME type to offer (default text/plain)."},
+                "data": {"type": "string", "description": "UTF-8 text payload."},
+                "data_base64": {"type": "string", "description": "Base64 binary payload, instead of data."}
+            })
+        },
+        &[],
+    )
+    .idempotent(),
 };
 
 // -- parameter plumbing -------------------------------------------------------

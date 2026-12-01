@@ -1,0 +1,208 @@
+//! `scry mcp`: a thin, stateless MCP proxy over the daemon.
+//!
+//! The daemon owns the tool catalog (`tool_catalog`) and decides which
+//! surface a client sees; the proxy forwards the client's name, serves the
+//! catalog as `instructions` + `tools/list`, and turns each `tools/call`
+//! into one JSON-RPC request on a fresh daemon connection. It keeps no
+//! workspace state: every workspace-scoped tool takes `workspace`.
+//!
+//! stdout carries only MCP frames; diagnostics go to stderr.
+
+mod daemon;
+mod result;
+
+use std::{sync::Arc, time::Duration};
+
+use clap::Args;
+use rmcp::{
+    ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
+    model::{
+        CallToolRequestParams, CallToolResponse, DiscoverResult, Implementation,
+        InitializeRequestParams, InitializeResult, ListToolsResult, PaginatedRequestParams,
+        ServerCapabilities, ServerConfig, Tool, ToolsCapability,
+    },
+    service::RequestContext,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::OnceCell;
+
+use crate::cli::{DaemonTarget, client::Failure};
+use daemon::DaemonLink;
+
+/// `scry mcp` options.
+#[derive(Args, Debug, Clone, Default)]
+pub struct McpArgs {}
+
+/// The tool catalog the daemon served for this connection's client.
+#[derive(Deserialize)]
+struct Catalog {
+    instructions: Option<String>,
+    tools: Vec<Tool>,
+}
+
+/// The MCP server handler: one per MCP connection.
+#[derive(Clone)]
+struct Proxy {
+    daemon: DaemonLink,
+    /// Fetched once per connection: the tool list is static
+    /// (`listChanged: false`). Failures are not cached.
+    catalog: Arc<OnceCell<Catalog>>,
+}
+
+impl Proxy {
+    fn new(daemon: DaemonLink) -> Self {
+        Self {
+            daemon,
+            catalog: Arc::new(OnceCell::new()),
+        }
+    }
+
+    /// The catalog for `client`, fetched from the daemon on first use.
+    async fn catalog(&self, client: Option<&str>) -> Result<&Catalog, Failure> {
+        self.catalog
+            .get_or_try_init(|| async {
+                let reply = self
+                    .daemon
+                    .call("tool_catalog", json!({"client": client}))
+                    .await?;
+                serde_json::from_value(reply)
+                    .map_err(|err| Failure::Protocol(format!("malformed tool catalog: {err}")))
+            })
+            .await
+    }
+
+    /// The server instructions, or `None` (logged) when the daemon is
+    /// unreachable: connecting must still succeed so tool calls can report
+    /// what is wrong.
+    async fn instructions(&self, client: Option<&str>) -> Option<String> {
+        match self.catalog(client).await {
+            Ok(catalog) => catalog.instructions.clone(),
+            Err(err) => {
+                eprintln!("scry mcp: cannot load the tool catalog: {}", describe(&err));
+                None
+            }
+        }
+    }
+}
+
+fn describe(failure: &Failure) -> String {
+    match failure {
+        Failure::Rpc(err) => format!("{} (code {})", err.message, err.code),
+        Failure::Transport(err) => err.to_string(),
+        Failure::Protocol(msg) => msg.clone(),
+    }
+}
+
+fn client_name(ctx: &RequestContext<RoleServer>) -> Option<String> {
+    ctx.client_info().map(|info| info.name)
+}
+
+impl ServerHandler for Proxy {
+    fn get_info(&self) -> ServerConfig {
+        let mut tools = ToolsCapability::default();
+        tools.list_changed = Some(false);
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools_with(tools)
+                .build(),
+        )
+        .with_server_info(Implementation::new("scry", env!("CARGO_PKG_VERSION")))
+    }
+
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, McpError> {
+        // Keeps `client_info()` working on later requests.
+        context.peer.set_peer_info(request.clone());
+        let mut result = self.negotiate_initialize(&request)?;
+        result.instructions = self.instructions(Some(&request.client_info.name)).await;
+        Ok(result)
+    }
+
+    async fn discover(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> Result<DiscoverResult, McpError> {
+        let mut info = self.get_info();
+        info.instructions = self.instructions(client_name(&context).as_deref()).await;
+        Ok(DiscoverResult::from_server_info(
+            self.supported_protocol_versions().into_owned(),
+            info,
+        ))
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        let catalog = self
+            .catalog(client_name(&context).as_deref())
+            .await
+            .map_err(|err| McpError::internal_error(describe(&err), None))?;
+        Ok(ListToolsResult::with_all_items(catalog.tools.clone()))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        // An unreachable daemon is a tool result, not a protocol error: the
+        // call below reports it.
+        if let Ok(catalog) = self.catalog(client_name(&context).as_deref()).await
+            && !catalog.tools.iter().any(|tool| tool.name == request.name)
+        {
+            return Err(McpError::invalid_params(
+                format!("Unknown tool: {}", request.name),
+                None,
+            ));
+        }
+        let params = Value::Object(request.arguments.unwrap_or_default());
+        let outcome = self.daemon.call(&request.name, params).await;
+        Ok(result::shape(outcome).into())
+    }
+}
+
+/// Runs `scry mcp` over stdio until the client closes stdin.
+pub fn run(target: DaemonTarget, _args: &McpArgs) -> i32 {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("scry=info,rmcp=warn")),
+        )
+        .init();
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("scry mcp: failed to start the async runtime: {err}");
+            return super::EXIT_ERROR;
+        }
+    };
+    let code = runtime.block_on(async {
+        let proxy = Proxy::new(DaemonLink::new(target));
+        match proxy.serve(rmcp::transport::stdio_pipes()).await {
+            Ok(running) => {
+                if let Err(err) = running.waiting().await {
+                    eprintln!("scry mcp: {err}");
+                }
+                super::EXIT_OK
+            }
+            // stdin closed before the client initialized.
+            Err(err) => {
+                eprintln!("scry mcp: {err}");
+                super::EXIT_OK
+            }
+        }
+    });
+    // Do not wait on stray blocking tasks (an auto-start in progress).
+    runtime.shutdown_timeout(Duration::from_millis(100));
+    code
+}
