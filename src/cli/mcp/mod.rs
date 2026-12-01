@@ -17,9 +17,9 @@ use clap::Args;
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
     model::{
-        CallToolRequestParams, CallToolResponse, DiscoverResult, Implementation,
-        InitializeRequestParams, InitializeResult, ListToolsResult, PaginatedRequestParams,
-        ServerCapabilities, ServerConfig, Tool, ToolsCapability,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, DiscoverResult,
+        Implementation, InitializeRequestParams, InitializeResult, ListToolsResult,
+        PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool, ToolsCapability,
     },
     service::RequestContext,
 };
@@ -162,8 +162,18 @@ impl ServerHandler for Proxy {
             ));
         }
         let params = Value::Object(request.arguments.unwrap_or_default());
-        let outcome = self.daemon.call(&request.name, params).await;
-        Ok(result::shape(&request.name, outcome).into())
+        // Cancellation (`notifications/cancelled`, or rmcp's stdin-EOF drain
+        // running out) drops the daemon call, closing its connection; the
+        // daemon then cancels the work. rmcp drops the reply to a cancelled
+        // id; returning a tool result (not an error) keeps its log quiet.
+        tokio::select! {
+            outcome = self.daemon.call(&request.name, params) => {
+                Ok(result::shape(&request.name, outcome).into())
+            }
+            () = context.ct.cancelled() => {
+                Ok(CallToolResult::error(vec![ContentBlock::text("cancelled")]).into())
+            }
+        }
     }
 }
 
