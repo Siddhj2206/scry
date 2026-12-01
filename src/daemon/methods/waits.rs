@@ -291,7 +291,10 @@ async fn wait_for_commit(call: Call) -> Result<Value, ErrorResponse> {
     let _in_flight = ws.track_wait();
 
     // Already past? The recent-event log is scanned after subscribing, so
-    // a commit landing between the scan and the loop is still caught.
+    // a commit landing between the scan and the loop is still caught —
+    // and after `sync_events`, so it reflects every commit the compositor
+    // applied before this request (not whatever the pump got to).
+    ws.sync_events().await?;
     if let Some(seq) = ws.recent_commit_seq(after_seq, window) {
         return Ok(json!({
             "seq": seq,
