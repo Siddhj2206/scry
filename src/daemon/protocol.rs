@@ -61,6 +61,41 @@ pub mod code {
     /// or no snapshot exists yet. The caller must capture a fresh
     /// `get_tree` snapshot.
     pub const SNAPSHOT_EVICTED: i64 = -32011;
+
+    /// The symbolic name of a code (`-32010` → `"STALE_REF"`), or `None`
+    /// for codes scry does not define.
+    pub fn name(code: i64) -> Option<&'static str> {
+        Some(match code {
+            PARSE_ERROR => "PARSE_ERROR",
+            INVALID_REQUEST => "INVALID_REQUEST",
+            METHOD_NOT_FOUND => "METHOD_NOT_FOUND",
+            INVALID_PARAMS => "INVALID_PARAMS",
+            INTERNAL => "INTERNAL",
+            UNKNOWN_WORKSPACE => "UNKNOWN_WORKSPACE",
+            WORKSPACE_CONFLICT => "WORKSPACE_CONFLICT",
+            READ_ONLY => "READ_ONLY",
+            UNKNOWN_WINDOW => "UNKNOWN_WINDOW",
+            UNKNOWN_OUTPUT => "UNKNOWN_OUTPUT",
+            TIMEOUT => "TIMEOUT",
+            CANCELLED => "CANCELLED",
+            COMPOSITOR => "COMPOSITOR",
+            PROCESS => "PROCESS",
+            STALE_REF => "STALE_REF",
+            SNAPSHOT_EVICTED => "SNAPSHOT_EVICTED",
+            _ => return None,
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn names_match_the_documented_codes() {
+            assert_eq!(super::name(-32010), Some("STALE_REF"));
+            assert_eq!(super::name(-32001), Some("UNKNOWN_WORKSPACE"));
+            assert_eq!(super::name(-32602), Some("INVALID_PARAMS"));
+            assert_eq!(super::name(-1), None);
+        }
+    }
 }
 
 /// A decoded JSON-RPC request.

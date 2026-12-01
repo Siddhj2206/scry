@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use crate::{
     OutputSpec,
     daemon::{
+        catalog::ToolMeta,
         protocol::{ErrorResponse, code},
         router::{MethodDef, Scope},
     },
@@ -25,6 +26,24 @@ pub const ADD: MethodDef = MethodDef {
             add(ws, call.params).await
         })
     },
+    mcp: ToolMeta::new(
+        "Add a virtual output (monitor) to the workspace, or reconfigure the one with the same name.",
+    )
+    .params(
+        || {
+            json!({
+                "name": {"type": "string", "description": "Output name, e.g. HEADLESS-2."},
+                "width": {"type": "integer", "minimum": 1, "description": "Mode width in pixels."},
+                "height": {"type": "integer", "minimum": 1, "description": "Mode height in pixels."},
+                "refreshMillihertz": {"type": "integer", "minimum": 1, "description": "Refresh rate in millihertz (default 60000)."},
+                "scale": {"type": "number", "exclusiveMinimum": 0, "description": "Output scale factor (default 1)."},
+                "x": {"type": "integer", "description": "Logical x position in the global space (default 0)."},
+                "y": {"type": "integer", "description": "Logical y position in the global space (default 0)."}
+            })
+        },
+        &["name", "width", "height"],
+    )
+    .idempotent(),
 };
 
 /// `output_list` — snapshot the workspace's virtual outputs.
@@ -43,6 +62,7 @@ pub const LIST: MethodDef = MethodDef {
             }))
         })
     },
+    mcp: ToolMeta::new("List the workspace's virtual outputs with modes, scale and positions."),
 };
 
 /// `output_remove` — withdraw a virtual output by `wl_output` name
@@ -58,6 +78,16 @@ pub const REMOVE: MethodDef = MethodDef {
             remove(ws, call.params).await
         })
     },
+    mcp: ToolMeta::new("Remove a virtual output from the workspace.")
+        .params(
+            || {
+                json!({
+                    "name": {"type": "string", "description": "Output name from output_list."}
+                })
+            },
+            &["name"],
+        )
+        .destructive(),
 };
 
 #[derive(Deserialize)]

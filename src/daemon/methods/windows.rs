@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use crate::{
     Rect, WindowId,
     daemon::{
+        catalog::ToolMeta,
         protocol::{ErrorResponse, code},
         registry::Workspace,
         router::{MethodDef, Scope},
@@ -93,6 +94,9 @@ pub const LIST_WINDOWS: MethodDef = MethodDef {
             Ok(payload)
         })
     },
+    mcp: ToolMeta::new(
+        "List the workspace's mapped windows and popups with ids, titles, app ids, pids and geometry.",
+    ),
 };
 
 /// `place_window` — deterministic `(x, y)` placement plus an optional
@@ -108,6 +112,22 @@ pub const PLACE_WINDOW: MethodDef = MethodDef {
             place(ws, call.params).await
         })
     },
+    mcp: ToolMeta::new(
+        "Move a window to exact logical coordinates and optionally resize it.",
+    )
+    .params(
+        || {
+            json!({
+                "window": {"type": "integer", "minimum": 0, "description": "Window id from list_windows."},
+                "x": {"type": "integer", "description": "Logical x."},
+                "y": {"type": "integer", "description": "Logical y."},
+                "width": {"type": "integer", "minimum": 1, "description": "New width (with height)."},
+                "height": {"type": "integer", "minimum": 1, "description": "New height (with width)."}
+            })
+        },
+        &["window", "x", "y"],
+    )
+    .idempotent(),
 };
 
 /// `capture_window` — occlusion-free capture of one window as base64
@@ -123,6 +143,18 @@ pub const CAPTURE_WINDOW: MethodDef = MethodDef {
             capture_window(ws, call.params).await
         })
     },
+    mcp: ToolMeta::new(
+        "Capture one window, occlusion-free, as an image.",
+    )
+    .params(
+        || {
+            json!({
+                "window": {"type": "integer", "minimum": 0, "description": "Window id from list_windows."},
+                "format": {"type": "string", "enum": ["png", "webp"], "description": "Image encoding (default png)."}
+            })
+        },
+        &["window"],
+    ),
 };
 
 /// `capture_workspace` — a workspace output composited in z-order as
@@ -138,6 +170,18 @@ pub const CAPTURE_WORKSPACE: MethodDef = MethodDef {
             capture_workspace(ws, call.params).await
         })
     },
+    mcp: ToolMeta::new(
+        "Capture a workspace output composited in z-order, as an image.",
+    )
+    .params(
+        || {
+            json!({
+                "output": {"type": "string", "description": "Output name (default: the primary output)."},
+                "format": {"type": "string", "enum": ["png", "webp"], "description": "Image encoding (default png)."}
+            })
+        },
+        &[],
+    ),
 };
 
 /// `get_damage` — normalized damage rectangles, optionally filtered by
@@ -153,6 +197,18 @@ pub const GET_DAMAGE: MethodDef = MethodDef {
             get_damage(ws, call.params).await
         })
     },
+    mcp: ToolMeta::new(
+        "Report damaged screen regions, optionally only after a seq or for one window.",
+    )
+    .params(
+        || {
+            json!({
+                "after_seq": {"type": "integer", "minimum": 0, "description": "Only damage newer than this seq."},
+                "window": {"type": "integer", "minimum": 0, "description": "Window id from list_windows or wait_for_window."}
+            })
+        },
+        &[],
+    ),
 };
 
 /// Resolves the window id from `params.window` / `window_id` / `id`.

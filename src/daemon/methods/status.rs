@@ -18,6 +18,7 @@ use crate::{
     daemon::{
         DaemonContext,
         a11y::{self, BusReport},
+        catalog::ToolMeta,
         protocol::ErrorResponse,
         registry::Workspace,
         router::{MethodDef, Scope},
@@ -28,8 +29,19 @@ use crate::{
 /// workspace detail to one workspace.
 pub const STATUS: MethodDef = MethodDef {
     name: "status",
-    scope: Scope::Daemon,
+    scope: Scope::Daemon { mutating: false },
     run: |call| Box::pin(status(call.ctx, call.params)),
+    mcp: ToolMeta::new(
+        "Diagnose the daemon and its workspaces: health, buses, apps, and next_steps saying what to fix.",
+    )
+    .params(
+        || {
+            json!({
+                "workspace": {"type": "string", "description": "Only this workspace."}
+            })
+        },
+        &[],
+    ),
 };
 
 /// Bound on the per-workspace AT-SPI2 registry query: a wedged registry

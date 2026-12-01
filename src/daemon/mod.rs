@@ -23,6 +23,7 @@
 pub mod a11y;
 pub mod bus;
 pub mod canon;
+pub mod catalog;
 mod changelog;
 pub mod methods;
 pub mod portal;

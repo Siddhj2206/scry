@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::daemon::{
+    catalog::ToolMeta,
     protocol::ErrorResponse,
     registry::Workspace,
     router::{MethodDef, Scope},
@@ -30,6 +31,15 @@ pub const GET_CHANGES_SINCE: MethodDef = MethodDef {
             Ok(diff)
         })
     },
+    mcp: ToolMeta::new("Compact diff of everything that changed in the workspace since a seq.")
+        .params(
+            || {
+                json!({
+                    "seq": {"type": "integer", "minimum": 0, "description": "Your last-seen seq."}
+                })
+            },
+            &["seq"],
+        ),
 };
 
 /// `mark_set` — attach a named mark at a fresh point on the workspace's seq
@@ -45,6 +55,18 @@ pub const MARK_SET: MethodDef = MethodDef {
             mark_set(ws, call.params).await
         })
     },
+    mcp: ToolMeta::new(
+        "Put a named mark on the workspace's seq timeline.",
+    )
+    .params(
+        || {
+            json!({
+                "name": {"type": "string", "description": "Mark label (1-128 characters)."},
+                "metadata": {"type": "object", "description": "Optional data echoed back by mark_list."}
+            })
+        },
+        &["name"],
+    ),
 };
 
 /// `mark_list` — every named mark on the timeline, in seq order.
@@ -59,6 +81,7 @@ pub const MARK_LIST: MethodDef = MethodDef {
             Ok(json!({ "marks": ws.marks() }))
         })
     },
+    mcp: ToolMeta::new("List the named marks on the workspace's seq timeline."),
 };
 
 #[derive(Deserialize)]
