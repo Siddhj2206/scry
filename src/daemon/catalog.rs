@@ -111,8 +111,8 @@ impl ToolMeta {
     }
 }
 
-/// Which tools a client sees.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+/// Which tools a client sees. Also the CLI's `--tools`/`--surface` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Surface {
     /// One tool per Control API verb.

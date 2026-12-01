@@ -38,7 +38,9 @@ use rmcp::transport::streamable_http_server::{
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use super::{Proxy, ToolSurface, daemon::DaemonLink};
+use scry::daemon::catalog::Surface;
+
+use super::{Proxy, daemon::DaemonLink};
 
 /// The MCP endpoint's path.
 const ENDPOINT: &str = "/mcp";
@@ -74,7 +76,7 @@ impl std::fmt::Display for StartError {
 /// Serves MCP over HTTP on `addr` until `shutdown` is cancelled.
 pub(super) async fn serve(
     daemon: DaemonLink,
-    tools: Option<ToolSurface>,
+    tools: Option<Surface>,
     addr: SocketAddr,
     token: Option<String>,
     shutdown: CancellationToken,

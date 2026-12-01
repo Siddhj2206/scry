@@ -73,6 +73,17 @@ pub struct Call {
     pub peer_pid: Option<u32>,
 }
 
+impl Call {
+    /// The connection context this call arrived on, for forwarding nested
+    /// requests through [`dispatch`].
+    pub fn conn(&self) -> RequestContext {
+        RequestContext {
+            cancel: self.cancel.clone(),
+            peer_pid: self.peer_pid,
+        }
+    }
+}
+
 /// One registered control verb.
 pub struct MethodDef {
     /// The JSON-RPC `method` name.

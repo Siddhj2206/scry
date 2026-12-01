@@ -26,15 +26,7 @@ pub const MAX_STEPS: usize = 32;
 pub const WORKSPACES: MethodDef = MethodDef {
     name: "workspaces",
     scope: Scope::Daemon { mutating: true },
-    run: |call| {
-        Box::pin(async move {
-            let conn = RequestContext {
-                cancel: call.cancel,
-                peer_pid: call.peer_pid,
-            };
-            workspaces(&call.ctx, call.params, conn).await
-        })
-    },
+    run: |call| Box::pin(async move { workspaces(&call.ctx, call.conn(), call.params).await }),
     mcp: ToolMeta::new(
         "List, create or close workspaces. action \"create\" makes an isolated headless Wayland \
          workspace under an id you choose (repeating with the same options returns it; different \
@@ -68,8 +60,8 @@ enum Action {
 
 async fn workspaces(
     ctx: &Arc<DaemonContext>,
-    params: Value,
     conn: RequestContext,
+    params: Value,
 ) -> Result<Value, ErrorResponse> {
     let mut params = match params {
         Value::Null => Map::new(),
@@ -114,15 +106,7 @@ async fn workspaces(
 pub const EXECUTE: MethodDef = MethodDef {
     name: "execute",
     scope: Scope::Daemon { mutating: true },
-    run: |call| {
-        Box::pin(async move {
-            let conn = RequestContext {
-                cancel: call.cancel,
-                peer_pid: call.peer_pid,
-            };
-            execute(&call.ctx, call.params, conn).await
-        })
-    },
+    run: |call| Box::pin(async move { execute(&call.ctx, call.conn(), call.params).await }),
     mcp: ToolMeta::new(
         "Run typed scry tools as ordered steps in one call, e.g. [{\"tool\":\"get_tree\",\
          \"args\":{\"workspace\":\"w\"}}, {\"tool\":\"click_node\",\"args\":{...}}]. Each step \
@@ -183,8 +167,8 @@ enum Keep {
 
 async fn execute(
     ctx: &Arc<DaemonContext>,
-    params: Value,
     conn: RequestContext,
+    params: Value,
 ) -> Result<Value, ErrorResponse> {
     let params: ExecuteParams =
         serde_json::from_value(params).map_err(ErrorResponse::invalid_params)?;

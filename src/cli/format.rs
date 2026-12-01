@@ -86,8 +86,8 @@ pub enum Verb {
 }
 
 impl Verb {
-    /// Every verb, in Control API registration order.
-    pub const ALL: [Self; 36] = [
+    /// Every verb (a test checks this against the daemon's `METHODS`).
+    pub const ALL: &[Self] = &[
         Self::WorkspaceCreate,
         Self::WorkspaceList,
         Self::WorkspaceClose,
@@ -128,7 +128,7 @@ impl Verb {
 
     /// The verb whose wire method is `name`, if the CLI knows it.
     pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|verb| verb.name() == name)
+        Self::ALL.iter().copied().find(|verb| verb.name() == name)
     }
 
     /// The JSON-RPC method name sent on the wire.
@@ -965,6 +965,19 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// `Verb::ALL` lists every registered Control API verb, once.
+    #[test]
+    fn verbs_cover_every_registered_method() {
+        let mut names: Vec<&str> = Verb::ALL.iter().map(|verb| verb.name()).collect();
+        let mut methods: Vec<&str> = scry::daemon::router::METHODS
+            .iter()
+            .map(|def| def.name)
+            .collect();
+        names.sort_unstable();
+        methods.sort_unstable();
+        assert_eq!(names, methods);
+    }
 
     /// A capture step inside `scry execute` cannot be saved with `--out`
     /// (execute has none), so its line points at `--json` instead.

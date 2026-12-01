@@ -203,7 +203,7 @@ struct ToolCatalogArgs {
     client: Option<String>,
     /// Force a surface instead of choosing by client.
     #[arg(long, value_enum)]
-    surface: Option<mcp::ToolSurface>,
+    surface: Option<scry::daemon::catalog::Surface>,
 }
 
 #[derive(Subcommand)]
