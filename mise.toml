@@ -43,3 +43,6 @@ run = "podman run --rm -e CARGO_TARGET_DIR=/tmp/scry-target -v .:/workspace:Z -w
 
 [tasks.container-test-e2e]
 run = "podman run --rm -e CARGO_TARGET_DIR=/tmp/scry-target -v .:/workspace:Z -w /workspace scry-e2e cargo test --test e2e -- --ignored --nocapture"
+
+[tasks.container-test-e2e-mcp]
+run = "podman run --rm -e CARGO_TARGET_DIR=/tmp/scry-target -v .:/workspace:Z -w /workspace scry-e2e cargo test --test e2e_mcp -- --ignored --nocapture"
