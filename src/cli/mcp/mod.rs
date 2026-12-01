@@ -6,12 +6,14 @@
 //! into one JSON-RPC request on a fresh daemon connection. It keeps no
 //! workspace state: every workspace-scoped tool takes `workspace`.
 //!
-//! stdout carries only MCP frames; diagnostics go to stderr.
+//! Over stdio, stdout carries only MCP frames; diagnostics go to stderr.
+//! `--http` serves the same proxy over streamable HTTP (see `http`).
 
 mod daemon;
+mod http;
 mod result;
 
-use std::{sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use clap::Args;
 use rmcp::{
@@ -32,7 +34,32 @@ use daemon::DaemonLink;
 
 /// `scry mcp` options.
 #[derive(Args, Debug, Clone, Default)]
-pub struct McpArgs {}
+pub struct McpArgs {
+    /// Serve MCP streamable HTTP on ADDR (`PORT` alone means
+    /// 127.0.0.1:PORT) at `/mcp`, instead of stdio.
+    #[arg(long, value_name = "ADDR", value_parser = parse_http_addr)]
+    http: Option<SocketAddr>,
+
+    /// Bearer token HTTP clients must send; required when --http is not
+    /// loopback.
+    #[arg(
+        long,
+        env = "SCRY_MCP_TOKEN",
+        value_name = "TOKEN",
+        hide_env_values = true
+    )]
+    token: Option<String>,
+}
+
+/// `HOST:PORT`, or a bare port on loopback.
+fn parse_http_addr(value: &str) -> Result<SocketAddr, String> {
+    if let Ok(port) = value.parse::<u16>() {
+        return Ok(SocketAddr::from(([127, 0, 0, 1], port)));
+    }
+    value
+        .parse()
+        .map_err(|_| format!("expected HOST:PORT or PORT, got {value:?}"))
+}
 
 /// The tool catalog the daemon served for this connection's client.
 #[derive(Deserialize)]
@@ -166,6 +193,13 @@ impl ServerHandler for Proxy {
         // running out) drops the daemon call, closing its connection; the
         // daemon then cancels the work. rmcp drops the reply to a cancelled
         // id; returning a tool result (not an error) keeps its log quiet.
+        // Over HTTP, a dropped request cancels too.
+        let disconnect = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<http::Disconnect>())
+            .map(|disconnect| disconnect.0.clone())
+            .unwrap_or_default();
         tokio::select! {
             outcome = self.daemon.call(&request.name, params) => {
                 Ok(result::shape(&request.name, outcome).into())
@@ -173,12 +207,16 @@ impl ServerHandler for Proxy {
             () = context.ct.cancelled() => {
                 Ok(CallToolResult::error(vec![ContentBlock::text("cancelled")]).into())
             }
+            () = disconnect.cancelled() => {
+                Ok(CallToolResult::error(vec![ContentBlock::text("cancelled")]).into())
+            }
         }
     }
 }
 
-/// Runs `scry mcp` over stdio until the client closes stdin.
-pub fn run(target: DaemonTarget, _args: &McpArgs) -> i32 {
+/// Runs `scry mcp` over stdio until the client closes stdin, or over HTTP
+/// (`--http`) until interrupted.
+pub fn run(target: DaemonTarget, args: &McpArgs) -> i32 {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -197,6 +235,9 @@ pub fn run(target: DaemonTarget, _args: &McpArgs) -> i32 {
         }
     };
     let code = runtime.block_on(async {
+        if let Some(addr) = args.http {
+            return serve_http(DaemonLink::new(target), addr, args.token.clone()).await;
+        }
         let proxy = Proxy::new(DaemonLink::new(target));
         match proxy.serve(rmcp::transport::stdio_pipes()).await {
             Ok(running) => {
@@ -215,4 +256,38 @@ pub fn run(target: DaemonTarget, _args: &McpArgs) -> i32 {
     // Do not wait on stray blocking tasks (an auto-start in progress).
     runtime.shutdown_timeout(Duration::from_millis(100));
     code
+}
+
+/// Serves HTTP until SIGINT/SIGTERM.
+async fn serve_http(daemon: DaemonLink, addr: SocketAddr, token: Option<String>) -> i32 {
+    let token = token.filter(|token| !token.is_empty());
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let stop = shutdown.clone();
+    tokio::spawn(async move {
+        let mut term =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let term = async {
+            match term.as_mut() {
+                Some(term) => {
+                    term.recv().await;
+                }
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            () = term => {}
+        }
+        stop.cancel();
+    });
+    match http::serve(daemon, addr, token, shutdown).await {
+        Ok(()) => super::EXIT_OK,
+        Err(err) => {
+            eprintln!("scry mcp: {err}");
+            match err {
+                http::StartError::TokenRequired(_) => super::EXIT_USAGE,
+                http::StartError::Bind(..) => super::EXIT_ERROR,
+            }
+        }
+    }
 }
