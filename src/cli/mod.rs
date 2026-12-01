@@ -36,7 +36,11 @@ const EXIT_NO_DAEMON: i32 = 3;
 /// serves as typed-surface `instructions`, one bullet each. Tool names are
 /// Control API verbs (the CLI subcommands drive the same verbs).
 fn agent_guide_help() -> String {
-    let mut help = String::from("Agent guide (also served by `scry mcp` as MCP instructions):\n");
+    let mut help = String::from(
+        "Agent guide (also served by `scry mcp` as MCP instructions):\n  \
+         Names like spawn_app or workspace_create are MCP tool and Control API verb names;\n  \
+         on the CLI the same verbs are subcommands (e.g. `scry spawn`, `scry workspace create`).\n",
+    );
     for point in scry::daemon::guide::GUIDE {
         help.push_str("  - ");
         help.push_str(point.typed);
