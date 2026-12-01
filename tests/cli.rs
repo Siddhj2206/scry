@@ -590,3 +590,23 @@ fn cli_is_stateless_and_autostarts_on_default_socket() {
     assert_eq!(out.status.code(), Some(3));
     assert!(stderr(&out).contains("cannot connect to daemon"));
 }
+
+/// `scry --help` carries the agent guide, sentence for sentence the same
+/// one MCP clients get as `instructions` (issue #33).
+#[test]
+fn help_shows_the_agent_guide() {
+    let out = Command::new(env!("CARGO_BIN_EXE_scry"))
+        .arg("--help")
+        .output()
+        .expect("failed to run scry");
+    assert!(out.status.success(), "{}", stderr(&out));
+    let help = stdout(&out);
+    assert!(help.contains("Agent guide"), "{help}");
+    for point in scry::daemon::guide::GUIDE {
+        assert!(
+            help.contains(point.typed),
+            "missing {:?}:\n{help}",
+            point.typed
+        );
+    }
+}

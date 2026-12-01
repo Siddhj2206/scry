@@ -32,6 +32,19 @@ const EXIT_USAGE: i32 = 2;
 /// Exit status: the daemon could not be reached.
 const EXIT_NO_DAEMON: i32 = 3;
 
+/// The agent-guide section of `scry --help`: the same points `scry mcp`
+/// serves as typed-surface `instructions`, one bullet each. Tool names are
+/// Control API verbs (the CLI subcommands drive the same verbs).
+fn agent_guide_help() -> String {
+    let mut help = String::from("Agent guide (also served by `scry mcp` as MCP instructions):\n");
+    for point in scry::daemon::guide::GUIDE {
+        help.push_str("  - ");
+        help.push_str(point.typed);
+        help.push('\n');
+    }
+    help
+}
+
 /// `scry` — thin CLI over the scry daemon's Unix-socket JSON-RPC API.
 #[derive(Parser)]
 #[command(
@@ -40,7 +53,8 @@ const EXIT_NO_DAEMON: i32 = 3;
     about = "headless Wayland compositor control CLI",
     long_about = "A thin, stateless proxy over the scry daemon's Unix-socket JSON-RPC API.\n\
                   Every command connects, issues one verb and exits; the daemon owns\n\
-                  all workspace, compositor and process state."
+                  all workspace, compositor and process state.",
+    after_long_help = agent_guide_help()
 )]
 struct Cli {
     /// Daemon control socket.

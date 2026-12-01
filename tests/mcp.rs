@@ -138,8 +138,9 @@ fn mcp_client_creates_a_workspace_and_reads_status() {
     let daemon = common::daemon::spawn_daemon();
     let mcp = Mcp::connect(&daemon.socket_path);
 
+    // A named client gets the typed surface, and the agent guide for it.
     let instructions = mcp.instructions().expect("server instructions");
-    assert!(instructions.contains("workspace"), "{instructions}");
+    assert_eq!(instructions, scry::daemon::guide::typed());
 
     let names: HashSet<String> = mcp.tools().iter().map(|t| t.name.to_string()).collect();
     for verb in ["workspace_create", "status", "get_tree", "click_node"] {

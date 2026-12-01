@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::daemon::{
+    guide,
     protocol::ErrorResponse,
     router::{METHODS, MethodDef, Scope},
 };
@@ -124,17 +125,13 @@ pub fn select_surface(surface: Option<Surface>, client: Option<&str>) -> Surface
     }
 }
 
-/// The server instructions for a surface.
-///
-/// Placeholder until the shared agent guide lands.
-pub fn instructions(_surface: Surface) -> String {
-    "scry drives unmodified Wayland apps inside isolated headless workspaces. \
-     Create a workspace with workspace_create and pass its id as `workspace` on every \
-     workspace-scoped call. Inspect with get_tree/tree_find, act on `eN` refs with \
-     click_node/node_action, verify with tree_diff, wait_for_* or a capture. Waits are \
-     event-driven: never sleep. Close the workspaces you created when finished. When \
-     something fails, call status."
-        .to_string()
+/// The server instructions for a surface: the [agent guide](guide)
+/// rendered for it.
+pub fn instructions(surface: Surface) -> String {
+    match surface {
+        // `all` carries every typed tool, so the typed guide holds.
+        Surface::Typed | Surface::All => guide::typed(),
+    }
 }
 
 /// One verb as an MCP tool: `{name, description, inputSchema, annotations}`.
@@ -358,6 +355,37 @@ mod tests {
             let tool = all.iter().find(|t| t["name"] == verb).unwrap();
             let required = tool["inputSchema"]["required"].as_array().unwrap();
             assert!(required.contains(&json!("workspace")), "{verb}");
+        }
+    }
+
+    /// The loop tools' descriptions point at the next step of the agent
+    /// guide's inspect → act → verify loop.
+    #[test]
+    fn loop_tool_descriptions_steer_toward_the_loop() {
+        let description = |verb: &str| {
+            METHODS
+                .iter()
+                .find(|def| def.name == verb)
+                .unwrap_or_else(|| panic!("{verb} not registered"))
+                .mcp
+                .description
+        };
+        let steer: &[(&str, &[&str])] = &[
+            ("get_tree", &["tree_find", "click_node", "node_action"]),
+            ("tree_find", &["click_node", "node_action", "get_tree"]),
+            ("tree_diff", &["verify", "snapshot"]),
+            ("click_node", &["STALE_REF", "verify", "tree_diff"]),
+            ("node_action", &["STALE_REF", "verify", "tree_diff"]),
+            ("wait_for_window", &["never sleep"]),
+            ("wait_for_commit", &["never sleep"]),
+            ("wait_for_idle", &["never sleep"]),
+            ("portal_script_set", &["before"]),
+        ];
+        for (verb, phrases) in steer {
+            let text = description(verb);
+            for phrase in *phrases {
+                assert!(text.contains(phrase), "{verb}: {text:?} lacks {phrase:?}");
+            }
         }
     }
 
