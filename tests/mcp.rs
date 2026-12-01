@@ -10,6 +10,8 @@ mod common;
 
 use std::{collections::HashSet, ffi::OsString, path::Path, path::PathBuf, time::Duration};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use common::a11y;
 use rmcp::{
     RoleClient, ServiceError, ServiceExt,
     model::{
@@ -148,10 +150,12 @@ fn mcp_client_creates_a_workspace_and_reads_status() {
     let payload = structured(&created);
     assert_eq!(payload["workspace"]["id"], "mcp-a");
     assert!(payload.get("command_id").is_some(), "envelope: {payload}");
-    // Text is the same payload as compact single-line JSON.
+    // Text is the CLI's compact human line, not JSON.
     let line = text(&created);
-    assert!(!line.contains('\n'), "{line}");
-    assert_eq!(&serde_json::from_str::<Value>(&line).unwrap(), payload);
+    assert!(
+        line.starts_with("workspace \"mcp-a\" created (seq "),
+        "{line}"
+    );
 
     // The workspace is real: a Wayland client maps a window in it.
     let ws_socket = PathBuf::from(payload["workspace"]["socket_path"].as_str().unwrap());
@@ -171,6 +175,256 @@ fn mcp_client_creates_a_workspace_and_reads_status() {
         .map(|w| w["id"].as_str().unwrap())
         .collect();
     assert_eq!(ids, ["mcp-a"]);
+}
+
+// -- result shaping ----------------------------------------------------------------
+
+/// `BTN_LEFT` on the evdev wire.
+const BTN_LEFT: u32 = 0x110;
+/// The fill color `TestClient::map_toplevel` paints (0xAARRGGBB).
+const TOPLEVEL_RGBA: [u8; 4] = [0x33, 0x66, 0x99, 0xff];
+
+/// A fake app whose one frame (`title`) holds one push button `button`.
+fn app_tree(title: &str, button: &str) -> a11y::FakeNode {
+    a11y::FakeNode::new("fake-app", "application").child(
+        a11y::FakeNode::new(title, "frame")
+            .bounds([0, 0, 400, 300])
+            .child(
+                a11y::FakeNode::new(button, "button")
+                    .bounds([10, 20, 80, 30])
+                    .actions(&["click"]),
+            ),
+    )
+}
+
+/// The first node with `role` in a `get_tree` payload.
+fn find_role<'a>(tree: &'a Value, role: &str) -> &'a Value {
+    fn walk<'b>(node: &'b Value, role: &str) -> Option<&'b Value> {
+        if node["role"] == role {
+            return Some(node);
+        }
+        node["children"]
+            .as_array()?
+            .iter()
+            .find_map(|child| walk(child, role))
+    }
+    tree["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w.get("root"))
+        .find_map(|root| walk(root, role))
+        .unwrap_or_else(|| panic!("no {role} in {tree}"))
+}
+
+/// A workspace with one mapped 400x300 toplevel titled `title`, waited
+/// for over MCP. Returns the AT-SPI2 bus address, the Wayland client and
+/// its toplevel (keep both alive).
+fn workspace_with_window(
+    mcp: &Mcp,
+    id: &str,
+    title: &str,
+    extra: Value,
+) -> (String, common::TestClient, common::Toplevel) {
+    let mut params = json!({"workspace": id});
+    params
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    let created = mcp.call("workspace_create", params);
+    let ws = &structured(&created)["workspace"];
+    let mut wl = common::TestClient::connect(Path::new(ws["socket_path"].as_str().unwrap()));
+    let toplevel = wl.map_toplevel(400, 300, "org.scry.Mcp", title);
+    mcp.call(
+        "wait_for_window",
+        json!({"workspace": id, "title": title, "timeout_ms": 10_000}),
+    );
+    let a11y = ws["bus"]["at_spi"]["address"].as_str().unwrap().to_string();
+    (a11y, wl, toplevel)
+}
+
+/// The roadmap's acceptance flow over stdio: `get_tree` reads as compact
+/// tree lines with refs (full payload structured), `click_node` delivers
+/// a real pointer click, and `capture_window` is a real image.
+#[test]
+fn tree_click_capture_over_mcp() {
+    let daemon = common::daemon::spawn_daemon();
+    let mcp = Mcp::connect(&daemon.socket_path);
+    let (a11y_addr, mut wl, _toplevel) = workspace_with_window(&mcp, "flow", "Flow", json!({}));
+    let _peer = a11y::serve(&a11y_addr, &app_tree("Flow", "Submit"));
+
+    let tree = mcp.call("get_tree", json!({"workspace": "flow"}));
+    let payload = structured(&tree);
+    assert!(payload["command_id"].is_u64(), "{payload}");
+    assert!(payload["seq"].is_u64(), "{payload}");
+    let button = find_role(payload, "button");
+    let button_ref = button["ref"].as_str().unwrap();
+    let lines = text(&tree);
+    assert!(lines.starts_with("snapshot "), "{lines}");
+    assert!(
+        lines.contains(&format!("[{button_ref}] button \"Submit\" (")),
+        "{lines}"
+    );
+
+    let clicked = mcp.call(
+        "click_node",
+        json!({"workspace": "flow", "ref": button_ref}),
+    );
+    assert!(text(&clicked).starts_with("clicked "), "{}", text(&clicked));
+    wl.pump_until(|s| {
+        s.pointer_buttons.contains(&(BTN_LEFT, 1)) && s.pointer_buttons.contains(&(BTN_LEFT, 0))
+    });
+
+    let window_id = button_window(payload);
+    let capture = mcp.call(
+        "capture_window",
+        json!({"workspace": "flow", "window": window_id}),
+    );
+    assert!(capture.structured_content.is_none(), "{capture:?}");
+    let images: Vec<_> = capture
+        .content
+        .iter()
+        .filter_map(|c| c.as_image())
+        .collect();
+    assert_eq!(images.len(), 1, "{capture:?}");
+    assert_eq!(images[0].mime_type, "image/png");
+    let bytes = BASE64.decode(&images[0].data).unwrap();
+    let decoded = image::load_from_memory(&bytes).unwrap().to_rgba8();
+    assert_eq!(decoded.dimensions(), (400, 300));
+    assert!(decoded.pixels().all(|p| p.0 == TOPLEVEL_RGBA));
+    let summary = text(&capture);
+    assert!(!summary.contains('\n'), "{summary}");
+    for part in [&format!("window {window_id}"), "400x300", "png", "seq "] {
+        assert!(summary.contains(part), "summary lacks {part:?}: {summary}");
+    }
+    assert!(!summary.contains(&images[0].data[..16]), "base64 in text");
+}
+
+/// The window id a `get_tree` payload fused the button into.
+fn button_window(tree: &Value) -> u64 {
+    tree["windows"][0]["window_id"].as_u64().unwrap()
+}
+
+/// `capture_workspace` returns an image of the output plus a summary
+/// naming it.
+#[test]
+fn capture_workspace_is_image_content() {
+    let daemon = common::daemon::spawn_daemon();
+    let mcp = Mcp::connect(&daemon.socket_path);
+    let (_a11y, _wl, _toplevel) = workspace_with_window(&mcp, "shot", "Shot", json!({}));
+    let capture = mcp.call(
+        "capture_workspace",
+        json!({"workspace": "shot", "format": "webp"}),
+    );
+    assert!(capture.structured_content.is_none());
+    let images: Vec<_> = capture
+        .content
+        .iter()
+        .filter_map(|c| c.as_image())
+        .collect();
+    assert_eq!(images.len(), 1, "{capture:?}");
+    assert_eq!(images[0].mime_type, "image/webp");
+    let bytes = BASE64.decode(&images[0].data).unwrap();
+    image::load_from_memory(&bytes).expect("webp decodes");
+    let summary = text(&capture);
+    assert!(
+        summary.contains("output ") && summary.contains("webp"),
+        "{summary}"
+    );
+}
+
+/// A ref invalidated by a UI change is an `isError` `STALE_REF` result
+/// that says to snapshot again.
+#[test]
+fn stale_ref_is_a_tool_error_with_resnapshot_hint() {
+    let daemon = common::daemon::spawn_daemon();
+    let mcp = Mcp::connect(&daemon.socket_path);
+    let (a11y_addr, _wl, _toplevel) = workspace_with_window(&mcp, "stale", "Stale", json!({}));
+    let peer = a11y::serve(&a11y_addr, &app_tree("Stale", "OK"));
+
+    let tree = mcp.call("get_tree", json!({"workspace": "stale"}));
+    let button = find_role(structured(&tree), "button");
+    let button_ref = button["ref"].as_str().unwrap();
+    peer.set_name(button["path"].as_str().unwrap(), "Renamed");
+
+    let result = mcp
+        .try_call(
+            "click_node",
+            json!({"workspace": "stale", "ref": button_ref}),
+        )
+        .unwrap();
+    assert_eq!(result.is_error, Some(true));
+    let message = text(&result);
+    assert!(message.starts_with("STALE_REF: "), "{message}");
+    assert!(message.contains("Hint: "), "{message}");
+    assert!(message.contains("tree_find"), "{message}");
+    let detail = structured(&result);
+    assert_eq!(detail["data"]["ref"], button_ref, "{detail}");
+}
+
+/// A mutating tool on a `readOnly` workspace says what still works.
+#[test]
+fn read_only_is_a_tool_error_listing_what_is_allowed() {
+    let daemon = common::daemon::spawn_daemon();
+    let mcp = Mcp::connect(&daemon.socket_path);
+    mcp.call(
+        "workspace_create",
+        json!({"workspace": "ro", "readOnly": true}),
+    );
+    let result = mcp
+        .try_call("click", json!({"workspace": "ro", "x": 1, "y": 1}))
+        .unwrap();
+    assert_eq!(result.is_error, Some(true));
+    let message = text(&result);
+    assert!(message.starts_with("READ_ONLY: "), "{message}");
+    for allowed in [
+        "get_tree",
+        "tree_find",
+        "tree_diff",
+        "capture_window",
+        "portal_history",
+    ] {
+        assert!(message.contains(allowed), "hint lacks {allowed}: {message}");
+    }
+    assert_eq!(structured(&result)["data"]["method"], "click");
+}
+
+/// Password text stays redacted in both the text and structured content
+/// of `get_tree` and `tree_find`.
+#[test]
+fn password_text_stays_redacted_over_mcp() {
+    let daemon = common::daemon::spawn_daemon();
+    let mcp = Mcp::connect(&daemon.socket_path);
+    let (a11y_addr, _wl, _toplevel) = workspace_with_window(&mcp, "pw", "Login", json!({}));
+    let secret = "hunter2-correct-horse";
+    let app = a11y::FakeNode::new("fake-app", "application").child(
+        a11y::FakeNode::new("Login", "frame")
+            .bounds([0, 0, 400, 300])
+            .child(
+                a11y::FakeNode::new("Password", "password text")
+                    .text(secret)
+                    .value_text(secret),
+            ),
+    );
+    let _peer = a11y::serve(&a11y_addr, &app);
+
+    for (tool, args) in [
+        ("get_tree", json!({"workspace": "pw"})),
+        (
+            "tree_find",
+            json!({"workspace": "pw", "role": "password text"}),
+        ),
+    ] {
+        let result = mcp.call(tool, args);
+        let lines = text(&result);
+        let payload = structured(&result).to_string();
+        assert!(!lines.contains(secret), "{tool} text leaks: {lines}");
+        assert!(
+            !payload.contains(secret),
+            "{tool} structured leaks: {payload}"
+        );
+        assert!(lines.contains("[REDACTED]"), "{tool}: {lines}");
+    }
 }
 
 // -- tools/list --------------------------------------------------------------------
@@ -242,6 +496,10 @@ fn daemon_errors_are_tool_errors_and_unknown_tools_are_protocol_errors() {
     assert_eq!(result.is_error, Some(true));
     let message = text(&result);
     assert!(message.starts_with("UNKNOWN_WORKSPACE:"), "{message}");
+    assert!(
+        message.contains("workspace_list") && message.contains("workspace_create"),
+        "hint: {message}"
+    );
     assert_eq!(structured(&result)["name"], "UNKNOWN_WORKSPACE");
 
     match mcp.try_call("no_such_tool", json!({})) {
@@ -299,6 +557,11 @@ fn mcp_autostarts_on_default_socket_and_honors_no_autostart() {
     let result = mcp.try_call("status", json!({})).expect("tool result");
     assert_eq!(result.is_error, Some(true));
     let message = text(&result);
+    assert!(message.starts_with("DAEMON_UNREACHABLE: "), "{message}");
     assert!(message.contains("cannot connect to daemon"), "{message}");
+    assert!(
+        message.contains("scry daemon") && message.contains("status"),
+        "hint: {message}"
+    );
     assert!(!dead.exists(), "--no-autostart must not start a daemon");
 }

@@ -1,25 +1,79 @@
 //! Turning a daemon reply into an MCP tool result.
 //!
-//! For now: the payload as compact single-line JSON text plus
-//! `structuredContent`; daemon errors become `isError` results named by
-//! their code.
+//! - Success: the CLI's compact human rendering for the verb as text
+//!   (compact single-line JSON where the CLI has none) plus the full
+//!   daemon payload as `structuredContent`.
+//! - Captures: MCP image content plus a one-line summary, and no
+//!   `structuredContent` (some clients forward only structured content
+//!   and would drop the image).
+//! - Errors: `isError` with `<CODE_NAME>: <message>` and a recovery hint
+//!   chosen by code; the error detail (with the daemon's `data`) is the
+//!   `structuredContent`.
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use rmcp::model::{CallToolResult, ContentBlock};
 use scry::daemon::protocol::code;
 use serde_json::{Value, json};
 
-use crate::cli::client::Failure;
+use crate::cli::{
+    client::Failure,
+    format::{self, Outcome, Verb},
+};
 
 /// Shapes one tool call's outcome.
-pub fn shape(outcome: Result<Value, Failure>) -> CallToolResult {
+pub fn shape(tool: &str, outcome: Result<Value, Failure>) -> CallToolResult {
     match outcome {
-        Ok(payload) => {
-            let mut result = CallToolResult::success(vec![ContentBlock::text(payload.to_string())]);
-            result.structured_content = Some(payload);
-            result
-        }
+        Ok(payload) => success(tool, payload),
         Err(failure) => error(failure),
     }
+}
+
+fn success(tool: &str, payload: Value) -> CallToolResult {
+    let verb = Verb::from_name(tool);
+    if let Some(verb @ (Verb::CaptureWindow | Verb::CaptureWorkspace)) = verb {
+        return capture(verb, &payload);
+    }
+    let text = match verb {
+        // No dedicated compact rendering (the CLI pretty-prints these).
+        None | Some(Verb::GetChangesSince | Verb::ClipboardGet) => payload.to_string(),
+        Some(verb) => format::render(verb, &payload, &Outcome::Default),
+    };
+    let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
+    result.structured_content = Some(payload);
+    result
+}
+
+/// A capture as image content plus a one-line summary.
+fn capture(verb: Verb, payload: &Value) -> CallToolResult {
+    let format = payload["format"].as_str().unwrap_or("png");
+    let data = payload["data"].as_str().unwrap_or_default();
+    let bytes = match BASE64.decode(data) {
+        Ok(bytes) if !bytes.is_empty() => bytes,
+        _ => {
+            return error(Failure::Protocol(format!(
+                "{} returned no decodable image data",
+                verb.name()
+            )));
+        }
+    };
+    let subject = match verb {
+        Verb::CaptureWindow => format!("window {}", payload["window_id"]),
+        _ => format!("output {:?}", payload["output"].as_str().unwrap_or("?")),
+    };
+    let seq = payload["seq"]
+        .as_u64()
+        .map(|seq| format!(" (seq {seq})"))
+        .unwrap_or_default();
+    let summary = format!(
+        "captured {subject}: {}x{} {format}, {} bytes{seq}",
+        payload["width"],
+        payload["height"],
+        bytes.len(),
+    );
+    CallToolResult::success(vec![
+        ContentBlock::text(summary),
+        ContentBlock::image(data, format!("image/{format}")),
+    ])
 }
 
 /// An `isError` result whose text starts with the error's code name.
@@ -45,7 +99,133 @@ fn error(failure: Failure) -> CallToolResult {
             ("DAEMON_PROTOCOL", message, detail)
         }
     };
-    let mut result = CallToolResult::error(vec![ContentBlock::text(format!("{name}: {message}"))]);
+    let mut text = format!("{name}: {message}");
+    let mut detail = detail;
+    if let Some(hint) = hint(name) {
+        text.push_str("\nHint: ");
+        text.push_str(hint);
+        detail["hint"] = json!(hint);
+    }
+    let mut result = CallToolResult::error(vec![ContentBlock::text(text)]);
     result.structured_content = Some(detail);
     result
+}
+
+/// The one-line recovery hint for an error's code name, if there is a
+/// specific next step.
+fn hint(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "STALE_REF" => {
+            "the UI changed since that ref was issued; re-run get_tree or tree_find and use a fresh ref."
+        }
+        "SNAPSHOT_EVICTED" => {
+            "that snapshot is gone; take a fresh snapshot with get_tree and use its refs."
+        }
+        "READ_ONLY" => {
+            "this workspace is read-only: inspection still works (get_tree, tree_find, tree_diff, \
+             list_windows, wait_for_*, capture_window, capture_workspace, portal_history); \
+             create a workspace without readOnly to act."
+        }
+        "UNKNOWN_WORKSPACE" => {
+            "call workspace_list to see existing workspaces, or workspace_create to make one."
+        }
+        "TIMEOUT" => {
+            "the condition was not met in time; call status to see workspace state, then retry with a \
+             longer timeout_ms or a different condition."
+        }
+        "DAEMON_UNREACHABLE" => {
+            "the scry daemon is not running at that socket; start it with `scry daemon`, or point \
+             `scry mcp` at it with --socket / SCRY_SOCKET (auto-start is off with --no-autostart), \
+             then call status."
+        }
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::client::RpcError;
+
+    fn rpc(code: i64, message: &str) -> Result<Value, Failure> {
+        Err(Failure::Rpc(RpcError {
+            code,
+            message: message.to_string(),
+            data: Some(json!({"workspace": "w"})),
+        }))
+    }
+
+    fn unreachable_daemon() -> Result<Value, Failure> {
+        Err(Failure::Transport(std::io::Error::other(
+            "cannot connect to daemon at /x.sock",
+        )))
+    }
+
+    fn text_of(result: &CallToolResult) -> String {
+        result
+            .content
+            .iter()
+            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Each error an agent can recover from names the next step.
+    #[test]
+    fn error_codes_map_to_recovery_hints() {
+        let cases: Vec<(Result<Value, Failure>, &str, &[&str])> = vec![
+            (
+                rpc(code::STALE_REF, "ref e3 is stale"),
+                "STALE_REF",
+                &["get_tree", "tree_find"],
+            ),
+            (
+                rpc(code::SNAPSHOT_EVICTED, "snapshot 2 evicted"),
+                "SNAPSHOT_EVICTED",
+                &["get_tree"],
+            ),
+            (
+                rpc(code::READ_ONLY, "workspace \"w\" was created readOnly"),
+                "READ_ONLY",
+                &[
+                    "get_tree",
+                    "tree_find",
+                    "tree_diff",
+                    "capture_window",
+                    "portal_history",
+                ],
+            ),
+            (
+                rpc(code::UNKNOWN_WORKSPACE, "no workspace \"w\""),
+                "UNKNOWN_WORKSPACE",
+                &["workspace_list", "workspace_create"],
+            ),
+            (rpc(code::TIMEOUT, "timed out"), "TIMEOUT", &["status"]),
+            (
+                unreachable_daemon(),
+                "DAEMON_UNREACHABLE",
+                &["scry daemon", "--socket", "status"],
+            ),
+        ];
+        for (outcome, name, mentions) in cases {
+            let result = shape("click_node", outcome);
+            assert_eq!(result.is_error, Some(true), "{name}");
+            let text = text_of(&result);
+            assert!(text.starts_with(&format!("{name}: ")), "{text}");
+            for word in mentions {
+                assert!(text.contains(word), "{name} hint lacks {word:?}: {text}");
+            }
+            assert_eq!(result.structured_content.unwrap()["name"], name);
+        }
+    }
+
+    /// Codes with no specific recovery keep the bare `<NAME>: <message>`
+    /// line, and the daemon's `data` survives in `structuredContent`.
+    #[test]
+    fn other_errors_keep_name_message_and_data() {
+        let result = shape("click", rpc(code::UNKNOWN_WINDOW, "no window 9"));
+        assert_eq!(text_of(&result), "UNKNOWN_WINDOW: no window 9");
+        let detail = result.structured_content.unwrap();
+        assert_eq!(detail["data"], json!({"workspace": "w"}));
+    }
 }

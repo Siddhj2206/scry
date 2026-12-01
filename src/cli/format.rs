@@ -80,6 +80,48 @@ pub enum Verb {
 }
 
 impl Verb {
+    /// Every verb, in Control API registration order.
+    pub const ALL: [Self; 33] = [
+        Self::WorkspaceCreate,
+        Self::WorkspaceList,
+        Self::WorkspaceClose,
+        Self::OutputAdd,
+        Self::OutputList,
+        Self::OutputRemove,
+        Self::SpawnApp,
+        Self::ListWindows,
+        Self::PlaceWindow,
+        Self::CaptureWindow,
+        Self::CaptureWorkspace,
+        Self::GetDamage,
+        Self::Click,
+        Self::Drag,
+        Self::TypeText,
+        Self::KeyCombo,
+        Self::ClipboardGet,
+        Self::ClipboardSet,
+        Self::WaitForWindow,
+        Self::WaitForCommit,
+        Self::WaitForIdle,
+        Self::GetTree,
+        Self::TreeFind,
+        Self::TreeDiff,
+        Self::ClickNode,
+        Self::NodeAction,
+        Self::GetChangesSince,
+        Self::MarkSet,
+        Self::MarkList,
+        Self::PortalScriptSet,
+        Self::PortalScriptClear,
+        Self::PortalHistory,
+        Self::Status,
+    ];
+
+    /// The verb whose wire method is `name`, if the CLI knows it.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|verb| verb.name() == name)
+    }
+
     /// The JSON-RPC method name sent on the wire.
     pub fn name(self) -> &'static str {
         match self {

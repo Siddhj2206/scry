@@ -163,7 +163,7 @@ impl ServerHandler for Proxy {
         }
         let params = Value::Object(request.arguments.unwrap_or_default());
         let outcome = self.daemon.call(&request.name, params).await;
-        Ok(result::shape(outcome).into())
+        Ok(result::shape(&request.name, outcome).into())
     }
 }
 
